@@ -5,6 +5,10 @@ import { h, iconBtn } from './dom.js';
 import { storageGet, storageSet } from './util.js';
 import { rowSplitter } from './layout.js';
 
+// The strip redraws at most this often: smooth enough for music, and half the work of 60 fps
+// (or less than a quarter on a 144 Hz monitor, where animation frames come that often).
+const FPS = 30;
+
 const MODES = [
   ['bars', 'Bars'],
   ['mirror', 'Mirror'],
@@ -16,7 +20,9 @@ export function initVisualizer() {
   const root = document.getElementById('viz');
   const canvas = document.createElement('canvas');
   const prefs = storageGet('playr.viz', { open: false, mode: 'bars' });
-  let frame = 0;
+  let frame = 0; // pending animation frame
+  let delay = 0; // pending timer until the next frame is due
+  let idleSince = 0; // when playback stopped; the bars get a moment to fall before drawing stops
   let freq = null;
   let wave = null;
   let peaks = null; // smoothed bar heights
@@ -43,9 +49,13 @@ export function initVisualizer() {
       iconBtn('x', 'Hide visualizer', () => setOpen(false), 'small')),
   );
 
+  let palette = null;
   const colors = () => {
-    const css = getComputedStyle(document.documentElement);
-    return { a: css.getPropertyValue('--accent').trim() || '#8b5cf6', b: css.getPropertyValue('--accent-2').trim() || '#ec4899' };
+    if (!palette) {
+      const css = getComputedStyle(document.documentElement);
+      palette = { a: css.getPropertyValue('--accent').trim() || '#8b5cf6', b: css.getPropertyValue('--accent-2').trim() || '#ec4899' };
+    }
+    return palette;
   };
 
   /** Log-spaced bands so bass and treble both get room. */
@@ -74,9 +84,30 @@ export function initVisualizer() {
     return out;
   }
 
+  /**
+   * Keeps drawing while music plays (at most FPS times a second) and for a moment after, then
+   * sleeps until playback resumes. Frames are spaced with a timer rather than skipped, so the
+   * window isn't woken at the monitor's full refresh rate just to do nothing.
+   */
+  function tick(now) {
+    frame = 0;
+    if (!prefs.open || document.hidden) return;
+    if (player.state.status === 'playing') idleSince = 0;
+    else if (!idleSince) idleSince = now;
+    draw();
+    if (idleSince && now - idleSince > 1500) return; // that was the final, settled frame
+    const wait = Math.max(0, 1000 / FPS - (performance.now() - now));
+    delay = setTimeout(() => {
+      delay = 0;
+      frame = requestAnimationFrame(tick);
+    }, wait);
+  }
+
+  function wake() {
+    if (prefs.open && !frame && !delay) frame = requestAnimationFrame(tick);
+  }
+
   function draw() {
-    frame = requestAnimationFrame(draw);
-    if (document.hidden) return;
     const an = player.analyser();
     const w = canvas.clientWidth;
     const ht = canvas.clientHeight;
@@ -165,10 +196,23 @@ export function initVisualizer() {
     storageSet('playr.viz', prefs);
     root.classList.toggle('hidden', !open);
     cancelAnimationFrame(frame);
-    if (open) frame = requestAnimationFrame(draw);
+    clearTimeout(delay);
+    frame = delay = 0;
+    idleSince = 0;
+    wake();
     emit('viz', open);
   }
 
   on('toggle-viz', () => setOpen(!prefs.open));
+  on('player', () => {
+    if (player.state.status === 'playing') idleSince = 0;
+    wake();
+  });
+  on('settings', () => {
+    palette = null;
+    wake();
+  });
+  document.addEventListener('visibilitychange', wake);
+  new ResizeObserver(wake).observe(canvas);
   setOpen(!!prefs.open);
 }

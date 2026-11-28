@@ -11,6 +11,7 @@ import { initQueue } from './queue.js';
 import { initSearch } from './search.js';
 import { initJobs } from './jobs.js';
 import { initVisualizer } from './visualizer.js';
+import { initEq } from './components/eq.js';
 import { toast } from './components/toast.js';
 import { comboOf, actionFor, capture } from './keys.js';
 import { initLayout, applyZoom, currentZoom } from './layout.js';
@@ -141,6 +142,7 @@ async function boot() {
   search = initSearch();
   initJobs();
   initVisualizer();
+  initEq();
   initShortcuts();
 
   const reload = debounce(async () => {
