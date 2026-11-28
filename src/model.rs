@@ -3,7 +3,7 @@
 
 use crate::library::{PlaylistOut, Snapshot, TrackOut};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct Band {
     pub key: String,
@@ -32,6 +32,9 @@ pub struct Library {
     pub generic_covers: HashSet<String>,
     /// Lower-cased "title band album file" per track, for filtering.
     pub search: Vec<String>,
+    /// Worked out on first use (both scan every band / song).
+    merges: OnceLock<Vec<(String, String)>>,
+    songs: OnceLock<HashSet<String>>,
 }
 
 /// Lower-case and strip accents (so "motorhead" finds "Motörhead").
@@ -177,6 +180,22 @@ impl Library {
 
     /// Band names that look like typos of each other, as (smaller, bigger) band keys.
     pub fn merge_suggestions(&self, dismissed: &HashSet<String>) -> Vec<(String, String)> {
+        self.merges
+            .get_or_init(|| self.find_merges())
+            .iter()
+            .filter(|(small, big)| !dismissed.contains(&format!("{small}>{big}")))
+            .cloned()
+            .collect()
+    }
+
+    /// Is there a local song with this band and title? (marks search results "in library")
+    pub fn has_song(&self, artist: &str, title: &str) -> bool {
+        self.songs
+            .get_or_init(|| self.snap.tracks.iter().map(|t| norm(&format!("{} {}", t.band, t.title))).collect())
+            .contains(&norm(&format!("{artist} {title}")))
+    }
+
+    fn find_merges(&self) -> Vec<(String, String)> {
         let bands: Vec<&Band> = self.bands.iter().filter(|b| !b.unknown).collect();
         let mut out = Vec::new();
         for i in 0..bands.len() {
@@ -195,10 +214,7 @@ impl Library {
                     continue;
                 }
                 let (small, big) = if a.tracks.len() <= b.tracks.len() { (a, b) } else { (b, a) };
-                let id = format!("{}>{}", small.key, big.key);
-                if !dismissed.contains(&id) {
-                    out.push((small.key.clone(), big.key.clone()));
-                }
+                out.push((small.key.clone(), big.key.clone()));
             }
         }
         out.sort_by_key(|(_, big)| std::cmp::Reverse(self.band(big).map(|b| b.tracks.len()).unwrap_or(0)));

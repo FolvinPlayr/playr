@@ -76,7 +76,7 @@ impl Viz {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let accent = theme::accent(&app.settings.accent);
-    let resp = egui::Panel::bottom("viz")
+    egui::Panel::bottom("viz")
         .resizable(true)
         .default_size(app.prefs.viz_height)
         .size_range(50.0..=500.0)
@@ -153,9 +153,4 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
-    let hgt = resp.response.rect.height();
-    if (hgt - app.prefs.viz_height).abs() > 1.0 && ui.ctx().input(|i| i.pointer.any_released()) {
-        app.prefs.viz_height = hgt;
-        app.save_prefs();
-    }
 }

@@ -11,7 +11,7 @@ const ROW: f32 = 40.0;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let accent = theme::accent(&app.settings.accent);
-    let resp = egui::Panel::right("queue")
+    egui::Panel::right("queue")
         .resizable(true)
         .default_size(app.prefs.queue_width)
         .size_range(240.0..=520.0)
@@ -136,9 +136,4 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.player.move_item(from, to);
             }
         });
-    let w = resp.response.rect.width();
-    if (w - app.prefs.queue_width).abs() > 1.0 && ui.ctx().input(|i| i.pointer.any_released()) {
-        app.prefs.queue_width = w;
-        app.save_prefs();
-    }
 }

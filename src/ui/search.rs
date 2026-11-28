@@ -6,7 +6,6 @@ use super::theme;
 use super::widgets::{self, icon_button};
 use super::App;
 use crate::api;
-use crate::model::norm;
 use crate::player::{Item, OnlineItem};
 use crate::youtube::SearchResult;
 use egui::{FontId, Pos2, Rect, RichText, Sense, Vec2};
@@ -193,7 +192,6 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                 if !app.search.loading && app.search.results.is_empty() && app.search.error.is_none() && !app.search.sent.is_empty() {
                     ui.label(RichText::new("Nothing found.").color(theme::TEXT_3));
                 }
-                let in_library: HashSet<String> = lib.tracks().iter().map(|t| norm(&format!("{} {}", t.band, t.title))).collect();
                 let results = app.search.results.clone();
                 let list_h = (results.len() as f32 * 48.0).min(460.0);
                 egui::ScrollArea::vertical().min_scrolled_height(list_h).max_height(list_h).show(ui, |ui| {
@@ -216,7 +214,7 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                         widgets::clipped_text(ui, sr, &sub, FontId::proportional(12.0), theme::TEXT_3);
                         let dr = Rect::from_min_max(Pos2::new(rect.right() - 106.0, rect.top()), Pos2::new(rect.right() - 8.0, rect.bottom()));
                         widgets::clipped_text_right(ui, dr, r.duration_text.as_deref().unwrap_or(""), FontId::proportional(12.0), theme::TEXT_3);
-                        if in_library.contains(&norm(&format!("{} {}", r.artist, r.title))) {
+                        if lib.has_song(&r.artist, &r.title) {
                             let pr = Rect::from_min_size(Pos2::new(rect.right() - 106.0, rect.top() + 6.0), Vec2::new(60.0, 14.0));
                             ui.painter().rect_filled(pr, 6, theme::GOOD.gamma_multiply(0.15));
                             ui.painter().text(pr.center(), egui::Align2::CENTER_CENTER, "IN LIBRARY", FontId::proportional(9.0), theme::GOOD);

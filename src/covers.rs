@@ -60,6 +60,14 @@ pub fn track_cover(core: &Core, id: i64, thumb: bool) -> Option<Vec<u8>> {
     }
 }
 
+/// The cached thumbnail file of a song's cover, if it has been made already.
+pub fn thumb_path(core: &Core, id: i64) -> Option<std::path::PathBuf> {
+    let snap = core.snapshot();
+    let t = snap.index.get(&id).map(|&i| &snap.tracks[i])?;
+    let p = core.cache_dir.join("thumbs").join(format!("{}_{}.jpg", id, t.mtime));
+    p.exists().then_some(p)
+}
+
 pub fn playlist_image(core: &Core, id: i64) -> Option<Vec<u8>> {
     std::fs::read(crate::api::playlist_image_path(core, id)).ok()
 }

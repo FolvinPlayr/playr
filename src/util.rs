@@ -134,7 +134,6 @@ pub fn path_str(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
-/// Standard base64 (for small data: URLs such as image previews).
 /// FNV-1a: a small, stable hash for cache file names.
 pub fn hash64(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -191,13 +190,6 @@ mod tests {
         assert!(!folder_in("D:\\Music\\a\\b", "D:\\Music", false));
         assert!(folder_in("D:\\Music", "D:\\Music\\", false));
         assert!(!folder_in("D:\\Musical", "D:\\Music", true));
-    }
-
-    #[test]
-    fn base64_encodes() {
-        assert_eq!(base64(b"Man"), "TWFu");
-        assert_eq!(base64(b"Ma"), "TWE=");
-        assert_eq!(base64(b"M"), "TQ==");
     }
 
     #[test]

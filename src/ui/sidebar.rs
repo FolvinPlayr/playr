@@ -31,7 +31,7 @@ fn nav(app: &mut App, ui: &mut Ui, icon: &str, label: &str, count: Option<usize>
 pub fn show(app: &mut App, ui: &mut Ui) {
     let lib = app.lib.clone();
     let radius = theme::radius(&app.settings.shape);
-    let resp = egui::Panel::left("sidebar")
+    egui::Panel::left("sidebar")
         .resizable(true)
         .default_size(app.prefs.sidebar_width)
         .size_range(170.0..=380.0)
@@ -121,9 +121,4 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 nav(app, ui, "⚙", "Settings", None, Route::Settings);
             });
         });
-    let w = resp.response.rect.width();
-    if (w - app.prefs.sidebar_width).abs() > 1.0 && ui.ctx().input(|i| i.pointer.any_released()) {
-        app.prefs.sidebar_width = w;
-        app.save_prefs();
-    }
 }

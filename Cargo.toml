@@ -11,6 +11,7 @@ rust-version = "1.85"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = "0.37"
 rfd = "0.18"
+raw-window-handle = "0.6"
 opener = { version = "0.9", features = ["reveal"] }
 # Audio
 cpal = "0.18"
@@ -31,6 +32,8 @@ which = "8"
 anyhow = "1"
 parking_lot = "0.12"
 dirs = "6"
+# OS media controls (media keys, Windows overlay, Linux MPRIS via pure-Rust D-Bus).
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

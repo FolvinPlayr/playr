@@ -3,7 +3,9 @@
 A music player built around the way you already keep music: files named like
 **`ALESTORM chomp chomp.mp3`** (band in capitals, then the song), spread over a few folders.
 
-Written in **Rust** (Tauri 2) with a small HTML/CSS/JS interface. It runs on **Windows and Linux**.
+Written entirely in **Rust**: a native interface (egui) and its own audio engine (Symphonia + cpal),
+no web view. It's built to be light — about 100 MB of memory, ~0 % CPU when idle and ~1–2 % of one
+core while playing. It runs on **Windows and Linux**.
 
 ---
 
@@ -16,10 +18,12 @@ Written in **Rust** (Tauri 2) with a small HTML/CSS/JS interface. It runs on **W
 | **Folder playlists** | Any folder – or several folders together – can be a playlist (sidebar → **+**, Ctrl-click to pick several; add more later with **+ Add folder**). Give it your own picture (right-click the playlist art) or let it use song covers. It always matches what's in the folder: drop a file in or delete one and the playlist (and the queue, if it's playing) follows within a second or two. |
 | **Easy selecting** | Click a song and drag up/down to select a whole range (hold Ctrl to add to the selection). |
 | **Waveform seek bar** | The progress bar shows the song's waveform – played part in colour, the rest grey. Click or drag to jump. |
-| **Volume up to 300 %** | Type an exact percentage next to the volume slider (or scroll on it). Above 100 % is a boost – loud songs can distort. |
+| **Volume up to 300 %** | Type an exact percentage next to the volume slider. Above 100 % is a boost – loud songs can distort. |
 | **Cover finder** | In *Edit tags*, right-click the picture (or *Find online*) to get matching artwork from YouTube Music, Deezer and Apple Music. |
-| **Resizable everything** | Drag the dividers between the blocks: top bar height, sidebar width, the line between a page's header and its song list (drag it all the way up to hide the header), player bar height (a taller player = bigger cover and waveform), visualizer height, queue width, list column borders and dialog corners. Dividers go as far as the window allows. Double-click a divider to reset it. Plus a band card size slider and *Interface size* in Settings (Ctrl + / Ctrl −). |
-| **Visualizer** | Optional strip above the player bar (bars button next to the queue button, or `V`). Hover it to switch between Bars, Mirror, Wave and Circle, or to hide it. |
+| **Resizable panels** | Drag the edges of the sidebar, the queue and the visualizer. Plus a band card size slider and *Interface size* in Settings (Ctrl + / Ctrl −). |
+| **Visualizer** | Optional strip above the player bar (button next to the queue button, or `V`). Switch between Bars, Mirror, Wave and Circle in its corner. It only redraws while music plays. |
+| **Media keys** | Keyboard media keys work even when Playr is in the background, and Windows shows the song in its media overlay (MPRIS on Linux). |
+| **Formats** | MP3, FLAC, M4A/AAC, ALAC, OGG Vorbis, WAV play natively; anything else ffmpeg can read (Opus/WebM, WMA, …) plays through ffmpeg. |
 | **Right-click menu** | Play next / add to queue, **edit tags** (one song or many at once), rename file, **convert to MP3** (one or many), set a rating, move/copy to a folder, show in folder, song stats, delete (to the Recycle Bin / Trash). |
 | **Self-adjusting ratings** | Every song starts at 3★. Listening to ≥ 80 % pushes it up; skipping pulls it down (earlier skip = bigger drop). Recent behaviour counts most (90-day half-life), so ratings follow your taste. You can set stars yourself – listening then keeps nudging them. **Smart shuffle** plays well-liked songs more often. |
 | **Stats** | A play counts once **80 %** of the song was actually heard (seeking ahead doesn't count). Plays, listening time, skip rate, plays per day, hour of day, top songs, top bands, most skipped, recently played – per 7 / 30 / 90 days, year or all time. Right-click a song → *Song info & stats* for its history. |
@@ -37,8 +41,8 @@ All shortcuts can be changed in **Settings → Keyboard shortcuts** (click one, 
 
 ## Install / run (Windows)
 
-* **Installer:** `src-tauri/target/release/bundle/nsis/Playr_1.0.0_x64-setup.exe` (installs for your user, no admin needed).
-* **Or portable:** run `src-tauri/target/release/playr.exe` directly.
+Playr is a single portable file: `target/release/playr.exe` (build it with `cargo build --release`).
+Copy it anywhere you like — it keeps its data in your user profile, not next to the exe.
 
 On first start choose your music folder (e.g. `D:\Music`). Songs appear within
 seconds; durations and covers fill in over the next half minute while you can already play.
@@ -48,7 +52,7 @@ on your PATH (`winget install yt-dlp.yt-dlp` and `winget install Gyan.FFmpeg`). 
 automatically; Settings → *Tools* shows what it found and has an *Update yt-dlp* button. Local
 playback works without them.
 
-Your data (play history, ratings, settings) lives in `%APPDATA%\com.folvinboi.playr\playr.db`.
+Your data (play history, ratings, settings, the last queue) lives in `%APPDATA%\com.folvinboi.playr\playr.db`.
 Your music files are only touched when you edit tags, rename, convert, move or delete.
 
 ---
@@ -59,43 +63,35 @@ Playr is cross-platform; build it on the Linux machine.
 
 ### 1. Dependencies
 
-Debian / Ubuntu (22.04+):
+Debian / Ubuntu:
 
 ```bash
-sudo apt install build-essential curl file libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg pipx
+sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev libgl1-mesa-dev ffmpeg pipx
 pipx install yt-dlp
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install webkit2gtk4.1-devel openssl-devel librsvg2-devel gcc gstreamer1-plugins-good gstreamer1-plugins-bad-free ffmpeg-free pipx
+sudo dnf install gcc pkgconf alsa-lib-devel libxkbcommon-devel mesa-libGL-devel ffmpeg-free pipx
 pipx install yt-dlp
 ```
 
 Arch:
 
 ```bash
-sudo pacman -S --needed webkit2gtk-4.1 base-devel openssl librsvg gst-plugins-good gst-plugins-bad gst-libav ffmpeg yt-dlp
+sudo pacman -S --needed base-devel alsa-lib libxkbcommon mesa ffmpeg yt-dlp
 ```
 
 Plus Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 
-The GStreamer plugins are what the Linux web view uses to decode MP3/M4A/Opus/WebM audio.
+Sound goes through ALSA (PipeWire and PulseAudio provide it). Works on X11 and Wayland.
 
 ### 2. Build
 
 ```bash
-cd "music playr/src-tauri"
+cd "music playr"
 cargo build --release            # → target/release/playr
-```
-
-For an installable package (`.deb`, `.rpm`, `.AppImage`):
-
-```bash
-cargo install tauri-cli --version "^2"
-cargo tauri build
 ```
 
 Your stats can come along: copy `playr.db` from `%APPDATA%\com.folvinboi.playr\` (Windows) to
@@ -107,19 +103,24 @@ first scan on Linux Playr re-links songs it recognises by file name and size.
 ## Development
 
 ```
-src-tauri/        Rust backend (Tauri 2)
-  src/naming.rs     band/title detection from file names (+ tests)
-  src/stats.rs      rating model (+ tests)
-  src/library.rs    folder scanning, move/rename detection, snapshot for the UI
-  src/watcher.rs    live folder updates
-  src/tags.rs       tag reading/writing (lofty; ffmpeg for WebM/MKV)
-  src/fileops.rs    rename / move / delete / convert
-  src/youtube.rs    YouTube Music search, streaming proxy, downloads (yt-dlp)
-  src/media.rs      media:// protocol for audio, covers and thumbnails
-  src/history.rs    play recording and the Stats page queries
-ui/               interface (plain ES modules, no build step)
+src/
+  main.rs           starts the core and the window
+  ui/               the interface (egui): views, track list, player bar, dialogs, shortcuts
+  audio/            audio engine: decoder thread, sound card output, HTTP streaming, ffmpeg fallback
+  player.rs         queue, shuffle/repeat, listening sessions (the 80 % rule)
+  model.rs          the interface's view of the library (bands, covers, search text)
+  api.rs            everything the interface asks the library to do
+  naming.rs         band/title detection from file names (+ tests)
+  stats.rs          rating model (+ tests)
+  library.rs        folder scanning, move/rename detection, snapshots
+  watcher.rs        live folder updates
+  tags.rs           tag reading/writing (lofty; ffmpeg for WebM/MKV)
+  fileops.rs        rename / move / delete / convert
+  youtube.rs        YouTube Music search, stream resolving, downloads (yt-dlp)
+  covers.rs         cover art and thumbnails
+  history.rs        play recording and the Stats page queries
 ```
 
-* Run tests: `cd src-tauri && cargo test`
+* Run tests: `cargo test`
 * Debug build: `cargo build`, then run `target/debug/playr`
 * Separate profile for experiments: set `PLAYR_DATA_DIR=/some/folder` before starting.

@@ -6,6 +6,7 @@ mod bands;
 mod dialogs;
 mod images;
 mod keys;
+mod media_keys;
 mod playerbar;
 mod queue;
 mod search;
@@ -106,6 +107,7 @@ pub struct App {
     pub jobs_open: bool,
     pub viz: viz::Viz,
     pub bar: playerbar::Bar,
+    media_keys: media_keys::MediaKeys,
     /// Scroll the queue to the playing song on its next draw.
     pub queue_scroll: bool,
     pub scanning: bool,
@@ -188,6 +190,7 @@ impl App {
             jobs_open: false,
             viz: viz::Viz::default(),
             bar: playerbar::Bar::default(),
+            media_keys: media_keys::MediaKeys::new(cc),
             queue_scroll: false,
             scanning: false,
             scan_progress: None,
@@ -406,6 +409,7 @@ impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Runs even while minimized, so songs keep advancing and plays keep being counted.
         self.player.tick();
+        media_keys::update(self);
         for n in self.player.notices.drain(..) {
             match n {
                 crate::player::Notice::Info(m) => self.toasts.info(m),
