@@ -15,6 +15,8 @@ const RATING_W: f32 = 92.0;
 const PLAYS_W: f32 = 56.0;
 const TIME_W: f32 = 62.0;
 const STAR: f32 = 14.0;
+/// Width a hidden column shrinks to (just its "+" button).
+const COLLAPSED_W: f32 = 22.0;
 
 #[derive(Default)]
 pub struct TrackList {
@@ -133,19 +135,62 @@ impl TrackList {
     }
 }
 
-fn columns(width: f32, show_band: bool) -> Vec<(Col, f32)> {
-    let fixed = NUM_W + RATING_W + PLAYS_W + TIME_W + 12.0;
-    let flex = (width - fixed).max(120.0);
-    let mut cols = vec![(Col::Num, NUM_W)];
-    if show_band {
-        cols.push((Col::Title, flex * 0.44));
-        cols.push((Col::Band, flex * 0.30));
-        cols.push((Col::Album, flex * 0.26));
-    } else {
-        cols.push((Col::Title, flex * 0.64));
-        cols.push((Col::Album, flex * 0.36));
+impl Col {
+    /// Name used to remember hidden columns.
+    pub fn key(self) -> &'static str {
+        match self {
+            Col::Num => "num",
+            Col::Title => "title",
+            Col::Band => "band",
+            Col::Album => "album",
+            Col::Rating => "rating",
+            Col::Plays => "plays",
+            Col::Time => "time",
+        }
     }
-    cols.extend([(Col::Rating, RATING_W), (Col::Plays, PLAYS_W), (Col::Time, TIME_W)]);
+
+    fn label(self) -> &'static str {
+        match self {
+            Col::Num => "#",
+            Col::Title => "TITLE",
+            Col::Band => "BAND",
+            Col::Album => "ALBUM",
+            Col::Rating => "RATING",
+            Col::Plays => "PLAYS",
+            Col::Time => "TIME",
+        }
+    }
+
+    fn right_aligned(self) -> bool {
+        matches!(self, Col::Num | Col::Plays | Col::Time)
+    }
+}
+
+/// Column layout: (column, width, hidden). Hidden columns shrink to a "+" slot and the text
+/// columns (title, band, album) share the space that frees up.
+fn columns(width: f32, show_band: bool, hidden: &HashSet<String>) -> Vec<(Col, f32, bool)> {
+    let is_hidden = |c: Col| hidden.contains(c.key());
+    let mut flex_cols = vec![(Col::Title, 0.44)];
+    if show_band {
+        flex_cols.push((Col::Band, 0.30));
+        flex_cols.push((Col::Album, 0.26));
+    } else {
+        flex_cols.push((Col::Album, 0.36));
+    }
+    let fixed_cols = [(Col::Rating, RATING_W), (Col::Plays, PLAYS_W), (Col::Time, TIME_W)];
+    let used: f32 = NUM_W
+        + 12.0
+        + fixed_cols.iter().map(|&(c, w)| if is_hidden(c) { COLLAPSED_W } else { w }).sum::<f32>()
+        + flex_cols.iter().filter(|(c, _)| is_hidden(*c)).count() as f32 * COLLAPSED_W;
+    let weight: f32 = flex_cols.iter().filter(|(c, _)| !is_hidden(*c)).map(|(_, w)| w).sum();
+    let flex = (width - used).max(80.0);
+    let mut cols = vec![(Col::Num, NUM_W, false)];
+    for (c, w) in flex_cols {
+        cols.push(if is_hidden(c) { (c, COLLAPSED_W, true) } else { (c, flex * w / weight.max(0.01), false) });
+    }
+    for (c, w) in fixed_cols {
+        cols.push(if is_hidden(c) { (c, COLLAPSED_W, true) } else { (c, w, false) });
+    }
     cols
 }
 
@@ -165,40 +210,68 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
     let accent = theme::accent(&app.settings.accent);
     let mut clicked_sort = None;
     let width = ui.available_width();
-    let cols = columns(width, show_band);
+    let cols = columns(width, show_band, &app.prefs.hidden_cols);
 
-    // Header
+    // Header: click a name to sort, "−" to hide the column, "+" to bring it back.
     let (head, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::BORDER));
     let mut x = head.left() + 6.0;
-    for &(col, w) in &cols {
-        let r = Rect::from_min_size(Pos2::new(x, head.top()), Vec2::new(w - 8.0, head.height()));
+    let mut toggle: Option<Col> = None;
+    let font = FontId::proportional(11.0);
+    for &(col, w, hidden) in &cols {
+        let cell = Rect::from_min_size(Pos2::new(x, head.top()), Vec2::new(w - 8.0, head.height()));
         x += w;
-        let (label, right) = match col {
-            Col::Num => ("#", true),
-            Col::Title => ("TITLE", false),
-            Col::Band => ("BAND", false),
-            Col::Album => ("ALBUM", false),
-            Col::Rating => ("RATING", false),
-            Col::Plays => ("PLAYS", true),
-            Col::Time => ("TIME", true),
-        };
+        let name = col.label().to_lowercase();
+        let name = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+        if hidden {
+            let b = Rect::from_center_size(Pos2::new(cell.left() + 7.0, cell.center().y), Vec2::splat(16.0));
+            let resp = ui.interact(b, ui.scope_id().with(("show-col", col.key())), Sense::click());
+            let color = if resp.hovered() { accent.text } else { theme::TEXT_3 };
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), color);
+            if resp.on_hover_text(format!("Show {name}")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                toggle = Some(col);
+            }
+            continue;
+        }
         let key = sort_key(col);
         let active = key.is_some_and(|k| k == sort.0);
-        let text = if active { format!("{label} {}", if sort.1 { "▾" } else { "▴" }) } else { label.to_string() };
+        let text = if active { format!("{} {}", col.label(), if sort.1 { "▾" } else { "▴" }) } else { col.label().to_string() };
         let color = if active { accent.text } else { theme::TEXT_3 };
-        let font = FontId::proportional(11.0);
-        if right {
-            clipped_text_right(ui, r, &text, font, color);
+        // The "−" sits at the outer end of the name (left of right-aligned names).
+        let mut label_rect = cell;
+        if col != Col::Num {
+            let minus = if col.right_aligned() {
+                label_rect.min.x += 16.0;
+                Rect::from_center_size(Pos2::new(cell.left() + 7.0, cell.center().y), Vec2::splat(16.0))
+            } else {
+                label_rect.max.x -= 16.0;
+                Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0))
+            };
+            let resp = ui.interact(minus, ui.scope_id().with(("hide-col", col.key())), Sense::click());
+            let color = if resp.hovered() { accent.text } else { theme::TEXT_3.gamma_multiply(0.7) };
+            ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", FontId::proportional(14.0), color);
+            if resp.on_hover_text(format!("Hide {name} to save space")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                toggle = Some(col);
+            }
+        }
+        if col.right_aligned() {
+            clipped_text_right(ui, label_rect, &text, font.clone(), color);
         } else {
-            clipped_text(ui, r, &text, font, color);
+            clipped_text(ui, label_rect, &text, font.clone(), color);
         }
         if let Some(k) = key {
-            let resp = ui.interact(r, ui.scope_id().with(("sort", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(label_rect, ui.scope_id().with(("sort", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 clicked_sort = Some(k.to_string());
             }
         }
+    }
+    if let Some(col) = toggle {
+        let hidden = &mut app.prefs.hidden_cols;
+        if !hidden.remove(col.key()) {
+            hidden.insert(col.key().to_string());
+        }
+        app.save_prefs();
     }
 
     let n = list.rows.len();
@@ -223,6 +296,8 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
     let lib = app.lib.clone();
     let tracks = lib.tracks();
 
+    // Rows touch (no gap), so a row is exactly ROW_H tall — drag-select maths relies on it.
+    ui.spacing_mut().item_spacing.y = 0.0;
     scroll.show_rows(ui, ROW_H, n, |ui, range| {
         let first_top = ui.cursor().top();
         let start = range.start;
@@ -270,9 +345,12 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             let small = FontId::proportional(12.5);
             let mut x = rect.left() + 6.0;
             let mut rating_rect = Rect::NOTHING;
-            for &(col, w) in &cols {
+            for &(col, w, hidden) in &cols {
                 let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w - 8.0, ROW_H));
                 x += w;
+                if hidden {
+                    continue;
+                }
                 match col {
                     Col::Num => {
                         if playing {

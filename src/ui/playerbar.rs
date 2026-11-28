@@ -16,7 +16,12 @@ pub struct Bar {
     /// Being dragged: the fraction under the pointer.
     drag: Option<f32>,
     volume_text: Option<String>,
+    /// Mouse-wheel movement over the volume control not yet turned into a 5 % step.
+    wheel: f32,
 }
+
+/// Each wheel notch over the volume control changes it by this much.
+const WHEEL_STEP: f32 = 0.05;
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     egui::Panel::bottom("player")
@@ -262,8 +267,40 @@ fn right_side(app: &mut App, ui: &mut Ui) {
         app.player.set_volume(v);
     }
     let icon = if muted || vol == 0.0 { "🔇" } else if vol < 0.5 { "🔉" } else { "🔊" };
-    if icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::WARN) } else { None }).clicked() {
+    let mute = icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::WARN) } else { None });
+    if mute.clicked() {
         app.player.toggle_mute();
+    }
+    // Scroll over the speaker, the slider or the % box to change the volume.
+    let area = mute.rect.union(r.rect).union(resp.rect);
+    if ui.rect_contains_pointer(area) {
+        let notches: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        egui::MouseWheelUnit::Page => delta.y * 4.0,
+                    },
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if notches != 0.0 {
+            app.bar.wheel += notches;
+            let steps = app.bar.wheel.trunc();
+            if steps != 0.0 {
+                app.bar.wheel -= steps;
+                let base = if app.player.muted { 0.0 } else { app.player.volume };
+                // Snap to the 5 % grid so scrolling lands on round numbers.
+                let next = ((base / WHEEL_STEP).round() + steps) * WHEEL_STEP;
+                app.player.set_volume(next);
+                app.bar.volume_text = None;
+            }
+        }
+    } else {
+        app.bar.wheel = 0.0;
     }
     ui.add_space(8.0);
     let q_on = app.prefs.queue_open;

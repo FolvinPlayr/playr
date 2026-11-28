@@ -61,6 +61,8 @@ pub struct UiPrefs {
     pub dismissed_merges: HashSet<String>,
     pub sidebar_width: f32,
     pub queue_width: f32,
+    /// Song list columns the user collapsed ("album", "plays", ...).
+    pub hidden_cols: HashSet<String>,
 }
 
 impl Default for UiPrefs {
@@ -77,6 +79,7 @@ impl Default for UiPrefs {
             dismissed_merges: HashSet::new(),
             sidebar_width: 220.0,
             queue_width: 320.0,
+            hidden_cols: HashSet::new(),
         }
     }
 }
@@ -110,6 +113,8 @@ pub struct App {
     media_keys: media_keys::MediaKeys,
     /// Scroll the queue to the playing song on its next draw.
     pub queue_scroll: bool,
+    /// Queue position of the song being dragged to a new place.
+    pub queue_drag: Option<usize>,
     pub scanning: bool,
     pub scan_progress: Option<(u64, u64)>,
     pub has_ytdlp: bool,
@@ -192,6 +197,7 @@ impl App {
             bar: playerbar::Bar::default(),
             media_keys: media_keys::MediaKeys::new(cc),
             queue_scroll: false,
+            queue_drag: None,
             scanning: false,
             scan_progress: None,
             has_ytdlp: tools.ytdlp.is_some(),

@@ -172,6 +172,21 @@ pub fn spinner(ui: &mut Ui, size: f32) {
     ui.add(egui::Spinner::new().size(size));
 }
 
+/// One line with things on the right (buttons, numbers) that always keep their room, and
+/// things on the left that get what's left over — long text there is cut with "…" instead of
+/// pushing the page wider than the window.
+pub fn split_row(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                left(ui);
+            });
+        });
+    });
+}
+
 /// Focuses a text field with all of its text selected (so typing replaces it).
 pub fn focus_select_all(ui: &Ui, resp: &Response, text: &str) {
     resp.request_focus();

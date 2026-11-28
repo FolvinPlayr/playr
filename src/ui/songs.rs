@@ -193,13 +193,24 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
     let radius = theme::radius(&app.settings.shape);
     let all = source(app, route);
     let art = 84.0;
+    // While a song from this list is playing, its cover stands in for the list's picture (only
+    // on screen — the playlist's own picture isn't changed, and comes back afterwards).
+    let playing_cover = app
+        .player
+        .current_track_id()
+        .and_then(|id| app.lib.track(id))
+        .filter(|t| t.has_cover && all.iter().any(|&i| app.lib.tracks()[i].id == t.id))
+        .map(|t| t.id);
+    let own_art = playing_cover.is_none();
     ui.horizontal(|ui| {
         let (rect, art_resp) = ui.allocate_exact_size(Vec2::splat(art), egui::Sense::click());
         let (kicker, title) = match route {
             Route::Band(key) => {
                 let band = app.lib.band(key);
                 let covers = band.map(|b| b.covers.clone()).unwrap_or_default();
-                widgets::mosaic(ui, &mut app.images, &covers, rect, key, radius);
+                if own_art {
+                    widgets::mosaic(ui, &mut app.images, &covers, rect, key, radius);
+                }
                 match band {
                     Some(b) if b.unknown => ("NO BAND IN THE FILE NAME".to_string(), b.name.clone()),
                     Some(b) => ("BAND".to_string(), b.name.clone()),
@@ -209,7 +220,9 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
             Route::Playlist(id) => match app.lib.playlist(*id).cloned() {
                 Some(p) => {
                     let key = p.image.map(|stamp| ImgKey::Playlist(p.id, stamp));
-                    if key.is_some() {
+                    if !own_art {
+                        // The song's cover is drawn below instead.
+                    } else if key.is_some() {
                         widgets::image_or_placeholder(ui, &mut app.images, key, rect, &p.name, radius);
                     } else {
                         let covers = app.lib.playlist_covers(&p);
@@ -221,9 +234,18 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 None => ("PLAYLIST".into(), "Playlist not found".into()),
             },
             _ => {
-                widgets::placeholder(ui, rect, "all songs", radius);
+                if own_art {
+                    widgets::placeholder(ui, rect, "all songs", radius);
+                }
                 ("LIBRARY".into(), "All songs".into())
             }
+        };
+        let art_resp = match playing_cover {
+            Some(id) => {
+                widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Cover(id)), rect, &title, radius);
+                art_resp.on_hover_text("Showing the cover of the song that's playing")
+            }
+            None => art_resp,
         };
         if let Route::Playlist(id) = route {
             let id = *id;

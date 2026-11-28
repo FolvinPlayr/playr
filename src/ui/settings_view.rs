@@ -3,6 +3,7 @@
 use super::actions::{self, Action};
 use super::keys;
 use super::theme;
+use super::widgets::split_row;
 use super::{App, Route};
 use crate::api;
 use crate::tools::ToolStatus;
@@ -45,16 +46,25 @@ fn section(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width((ui.available_width() * 0.5).min(380.0));
-            ui.label(label);
-            if !hint.is_empty() {
-                ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_3));
-            }
+    let text = |ui: &mut Ui| {
+        ui.label(label);
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_3));
+        }
+    };
+    if ui.available_width() < 560.0 {
+        // Narrow window: the control goes under its label.
+        text(ui);
+        ui.horizontal_wrapped(add);
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() * 0.5).min(380.0));
+                text(ui);
+            });
+            ui.horizontal_wrapped(add);
         });
-        add(ui);
-    });
+    }
     ui.add_space(6.0);
 }
 
@@ -81,7 +91,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let s = app.settings.clone();
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("settings").show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 10, bottom: 18 }).show(ui, |ui| {
-            ui.set_max_width(900.0);
             ui.label(RichText::new("Settings").size(24.0).strong());
             ui.label(RichText::new("Everything is saved as soon as you change it.").color(theme::TEXT_3));
             ui.add_space(12.0);
@@ -91,20 +100,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new("No folders yet.").color(theme::TEXT_3));
                 }
                 for f in &s.library_folders {
-                    ui.horizontal(|ui| {
-                        ui.label("📁");
-                        ui.label(f);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_row(
+                        ui,
+                        |ui| {
+                            ui.label(format!("📁 {f}")).on_hover_text(f);
+                        },
+                        |ui| {
                             if ui.small_button("Remove").on_hover_text("Remove from library (files stay on disk)").clicked() {
                                 app.actions.push(Action::RemoveLibraryFolder(f.clone()));
                             }
                             if ui.small_button("Open").clicked() {
                                 app.actions.push(Action::OpenFolder(f.clone()));
                             }
-                        });
-                    });
+                        },
+                    );
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add(egui::Button::new(RichText::new("＋ Add music folder").color(Color32::WHITE)).fill(accent.main)).clicked() {
                         app.actions.push(Action::AddLibraryFolder);
                     }
@@ -123,20 +134,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new("No folder playlists yet.").color(theme::TEXT_3));
                 }
                 for p in &lib.snap.playlists {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&p.name).strong());
-                        ui.label(RichText::new(format!("{} · {}", actions::plural(p.track_ids.len(), "song"), actions::plural(p.folders.len(), "folder"))).color(theme::TEXT_3).size(12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove playlist").clicked() {
+                    split_row(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new(&p.name).strong());
+                            let n = format!("{} · {}", actions::plural(p.track_ids.len(), "song"), actions::plural(p.folders.len(), "folder"));
+                            ui.label(RichText::new(n).color(theme::TEXT_3).size(12.0));
+                        },
+                        |ui| {
+                            if ui.small_button("Remove").on_hover_text("Remove the playlist (folders and files stay)").clicked() {
                                 app.actions.push(Action::RemovePlaylist(p.id));
                             }
-                            if ui.small_button("Open playlist").clicked() {
+                            if ui.small_button("Open").clicked() {
                                 app.actions.push(Action::Go(Route::Playlist(p.id)));
                             }
-                        });
-                    });
+                        },
+                    );
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("New playlist from folders…").clicked() {
                         app.actions.push(Action::AddPlaylist);
                     }
@@ -226,46 +241,49 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     Some(tools) => {
                         for t in tools {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&t.name).strong());
-                                match &t.path {
-                                    Some(p) => {
-                                        ui.label(RichText::new("✔").color(theme::GOOD));
-                                        ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::TEXT_2));
-                                        ui.label(RichText::new(p).color(theme::TEXT_3).size(11.5));
-                                    }
-                                    None => {
-                                        ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::WARN));
-                                    }
-                                }
-                                let key = match t.name.as_str() {
-                                    "yt-dlp" => Some("ytdlpPath"),
-                                    "ffmpeg" => Some("ffmpegPath"),
-                                    _ => None,
-                                };
-                                if let Some(key) = key {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let custom = if key == "ytdlpPath" { s.ytdlp_path.is_some() } else { s.ffmpeg_path.is_some() };
-                                        if custom && ui.small_button("Find automatically").clicked() {
-                                            app.update_settings(json!({ key: null }));
-                                            check_tools(app);
+                            let key = match t.name.as_str() {
+                                "yt-dlp" => Some("ytdlpPath"),
+                                "ffmpeg" => Some("ffmpegPath"),
+                                _ => None,
+                            };
+                            split_row(
+                                ui,
+                                |ui| {
+                                    ui.label(RichText::new(&t.name).strong());
+                                    match &t.path {
+                                        Some(p) => {
+                                            ui.label(RichText::new("✔").color(theme::GOOD));
+                                            ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::TEXT_2));
+                                            ui.label(RichText::new(p).color(theme::TEXT_3).size(11.5)).on_hover_text(p);
                                         }
-                                        if ui.small_button("Locate…").clicked() {
-                                            let key = key.to_string();
-                                            app.spawn(|| api::pick_file(Some("Locate the program".into()), false), move |app, p| {
-                                                if let Some(p) = p {
-                                                    app.update_settings(json!({ key: p }));
-                                                    check_tools(app);
-                                                }
-                                            });
+                                        None => {
+                                            ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::WARN))
+                                                .on_hover_text(&t.install_hint);
                                         }
-                                    });
-                                }
-                            });
+                                    }
+                                },
+                                |ui| {
+                                    let Some(key) = key else { return };
+                                    let custom = if key == "ytdlpPath" { s.ytdlp_path.is_some() } else { s.ffmpeg_path.is_some() };
+                                    if custom && ui.small_button("Find automatically").clicked() {
+                                        app.update_settings(json!({ key: null }));
+                                        check_tools(app);
+                                    }
+                                    if ui.small_button("Locate…").clicked() {
+                                        let key = key.to_string();
+                                        app.spawn(|| api::pick_file(Some("Locate the program".into()), false), move |app, p| {
+                                            if let Some(p) = p {
+                                                app.update_settings(json!({ key: p }));
+                                                check_tools(app);
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                         }
                     }
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Re-check").clicked() {
                         check_tools(app);
                     }
@@ -275,7 +293,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 });
                 if let Some(out) = &app.settings_view.ytdlp_update {
-                    ui.label(RichText::new(out).monospace().size(11.5).color(theme::TEXT_3));
+                    ui.add(egui::Label::new(RichText::new(out).monospace().size(11.5).color(theme::TEXT_3)).wrap());
                 }
             });
 
@@ -285,16 +303,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new("None. Merge typo variants from the Bands page.").color(theme::TEXT_3));
                 }
                 for a in aliases {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&a.alias_key).color(theme::TEXT_2));
-                        ui.label("→");
-                        ui.label(RichText::new(&a.target_name).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    split_row(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new(&a.alias_key).color(theme::TEXT_2));
+                            ui.label("→");
+                            ui.label(RichText::new(&a.target_name).strong());
+                        },
+                        |ui| {
                             if ui.small_button("Undo").clicked() {
                                 app.actions.push(Action::Unmerge(a.alias_key.clone()));
                             }
-                        });
-                    });
+                        },
+                    );
                 }
             });
 
@@ -331,10 +352,13 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
             }
         }
     }
-    egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+    // Plain rows rather than a Grid: a Grid remembers its column widths, so it wouldn't shrink
+    // with the window.
+    let label_w = (ui.available_width() * 0.4).clamp(140.0, 260.0);
+    {
         for (id, label, _) in keys::ACTIONS {
-            ui.label(*label);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([label_w, 20.0], egui::Label::new(*label).truncate());
                 let list = keys::bindings(app, id);
                 for (i, combo) in list.iter().enumerate() {
                     let listening = capture.as_ref().is_some_and(|(cid, ci)| cid == id && *ci == Some(i));
@@ -365,9 +389,8 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
                     app.update_settings(json!({ "keybinds": map }));
                 }
             });
-            ui.end_row();
         }
-    });
+    }
     if !app.settings.keybinds.is_empty() && ui.button("Reset all to defaults").clicked() {
         app.update_settings(json!({ "keybinds": {} }));
         app.toasts.success("Shortcuts reset");

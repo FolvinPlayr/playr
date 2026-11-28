@@ -56,8 +56,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     area = area.vertical_scroll_offset((c as f32 * ROW - 40.0).max(0.0));
                 }
             }
+            // Rows touch (no gap), so a row is exactly ROW tall — the drop maths relies on it.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let released = ui.input(|i| i.pointer.any_released());
+            let mut drop_at: Option<usize> = None;
+            let mut list_rect = Rect::NOTHING;
             area.show_rows(ui, ROW, n, |ui, range| {
                 let top = ui.cursor().top() - range.start as f32 * ROW;
+                list_rect = ui.clip_rect();
+                // Where the dragged song would land: the gap nearest the pointer.
+                let target = |p: Pos2| (((p.y - top) / ROW).round().max(0.0) as usize).min(n);
+                if let (Some(_), Some(p)) = (app.queue_drag, pointer) {
+                    let to = target(p);
+                    let y = top + to as f32 * ROW;
+                    let clip = ui.clip_rect();
+                    ui.painter().with_clip_rect(clip).hline(clip.left() + 2.0..=clip.right() - 2.0, y, (3.0, accent.main));
+                    ui.painter().with_clip_rect(clip).circle_filled(Pos2::new(clip.left() + 4.0, y), 4.0, accent.main);
+                    if released {
+                        drop_at = Some(to);
+                    }
+                }
                 for i in range {
                     let q = &app.player.queue[i];
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click_and_drag());
@@ -99,21 +117,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     if resp.double_clicked() {
                         jump = Some(i);
                     }
-                    // Drag to reorder: show where it would land.
-                    if resp.dragged() {
-                        if let Some(p) = pointer {
-                            let to = (((p.y - top) / ROW).round().max(0.0) as usize).min(n);
-                            let y = top + to as f32 * ROW;
-                            ui.painter().hline(rect.left()..=rect.right(), y, (2.0, accent.main));
-                        }
+                    if resp.drag_started() {
+                        app.queue_drag = Some(i);
                     }
-                    if resp.drag_stopped() {
-                        if let Some(p) = pointer {
-                            let to = (((p.y - top) / ROW).round().max(0.0) as usize).min(n);
-                            let to = if to > i { to - 1 } else { to };
-                            moved = Some((i, to));
-                        }
+                    if app.queue_drag == Some(i) {
+                        // The song being moved stays dimmed in its old place.
+                        ui.painter().rect_filled(rect, 5, theme::BG_SIDE.gamma_multiply(0.7));
                     }
+                    let resp = if app.queue_drag.is_some() { resp.on_hover_cursor(egui::CursorIcon::Grabbing) } else { resp };
                     resp.on_hover_text("Double-click to play · drag to reorder").context_menu(|ui| {
                         if ui.button("▶  Play now").clicked() {
                             jump = Some(i);
@@ -126,6 +137,45 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     });
                 }
             });
+            // Finish a drag: move the song to where it was dropped.
+            if let Some(from) = app.queue_drag {
+                if let Some(to) = drop_at {
+                    let to = if to > from { to - 1 } else { to };
+                    moved = Some((from, to));
+                    app.queue_drag = None;
+                } else if released || !ui.input(|i| i.pointer.primary_down()) {
+                    app.queue_drag = None;
+                } else if let Some(p) = pointer {
+                    // A copy of the song follows the pointer…
+                    if let Some(q) = app.player.queue.get(from) {
+                        let (title, band) = actions::item_title(&lib, &q.item);
+                        egui::Area::new(egui::Id::unique("queue-drag-ghost"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(p + Vec2::new(12.0, -14.0))
+                            .interactable(false)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style()).fill(theme::SURFACE_3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                                    ui.set_max_width(260.0);
+                                    ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                                    ui.add(egui::Label::new(RichText::new(band).size(11.5).color(theme::TEXT_3)).truncate());
+                                });
+                            });
+                    }
+                    // …and the list scrolls when it's dragged near the top or bottom edge.
+                    let edge = 36.0;
+                    let speed = if p.y < list_rect.top() + edge {
+                        (list_rect.top() + edge - p.y).min(edge) / 3.0
+                    } else if p.y > list_rect.bottom() - edge {
+                        -(p.y - (list_rect.bottom() - edge)).min(edge) / 3.0
+                    } else {
+                        0.0
+                    };
+                    if speed != 0.0 {
+                        ui.scroll_with_delta(Vec2::new(0.0, speed));
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
             if let Some(i) = jump {
                 app.player.jump(i);
             }

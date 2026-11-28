@@ -3,7 +3,7 @@
 use super::actions::{fmt_num, plural, Action};
 use super::images::ImgKey;
 use super::theme;
-use super::widgets::{self, fmt_ago, fmt_long, fmt_time};
+use super::widgets::{self, fmt_ago, fmt_long, fmt_time, split_row};
 use super::{App, Route};
 use crate::api;
 use crate::history::{StatsOut, TrackRank};
@@ -38,12 +38,17 @@ pub fn load(app: &mut App) {
     });
 }
 
+const TILE_W: f32 = 170.0;
+
 fn tile(ui: &mut Ui, label: &str, value: String, sub: String) {
     egui::Frame::NONE.fill(theme::SURFACE).corner_radius(8).inner_margin(12).show(ui, |ui| {
-        ui.set_width(170.0);
-        ui.label(RichText::new(label).size(11.5).color(theme::TEXT_3));
-        ui.label(RichText::new(value).size(22.0).strong());
-        ui.label(RichText::new(sub).size(11.5).color(theme::TEXT_3));
+        ui.set_width(TILE_W);
+        // Stacked, even though the tiles themselves sit in a row.
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(11.5).color(theme::TEXT_3));
+            ui.label(RichText::new(value).size(22.0).strong());
+            ui.label(RichText::new(sub).size(11.5).color(theme::TEXT_3));
+        });
     });
 }
 
@@ -64,16 +69,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("stats").show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 10, bottom: 18 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Stats").size(24.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (d, label) in RANGES.iter().rev() {
-                        if ui.selectable_label(app.stats_view.days == *d, *label).clicked() && app.stats_view.days != *d {
-                            app.stats_view.days = *d;
-                            load(app);
-                        }
+            ui.label(RichText::new("Stats").size(24.0).strong());
+            ui.horizontal_wrapped(|ui| {
+                for (d, label) in RANGES {
+                    if ui.selectable_label(app.stats_view.days == d, label).clicked() && app.stats_view.days != d {
+                        app.stats_view.days = d;
+                        load(app);
                     }
-                });
+                }
             });
             ui.label(RichText::new("A song counts as played once you've heard 80% of it.").color(theme::TEXT_3));
             ui.add_space(10.0);
@@ -97,13 +100,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 Some(d) => format!("in the last {d} days"),
                 None => t.first_play.map(|f| format!("since {}", widgets::fmt_date(f))).unwrap_or_default(),
             };
-            ui.horizontal_wrapped(|ui| {
-                tile(ui, "Listening time", fmt_long(t.listen_time), period.clone());
-                tile(ui, "Listened", fmt_num(t.listens as usize), format!("of {} started", fmt_num(t.plays as usize)));
-                let rate = if t.plays > 0 { t.skips as f64 / t.plays as f64 * 100.0 } else { 0.0 };
-                tile(ui, "Skipped", fmt_num(t.skips as usize), format!("{rate:.0}% skip rate"));
-                tile(ui, "Songs played", fmt_num(t.songs_played as usize), plural(t.bands_played as usize, "band"));
-            });
+            let rate = if t.plays > 0 { t.skips as f64 / t.plays as f64 * 100.0 } else { 0.0 };
+            let tiles = [
+                ("Listening time", fmt_long(t.listen_time), period.clone()),
+                ("Listened", fmt_num(t.listens as usize), format!("of {} started", fmt_num(t.plays as usize))),
+                ("Skipped", fmt_num(t.skips as usize), format!("{rate:.0}% skip rate")),
+                ("Songs played", fmt_num(t.songs_played as usize), plural(t.bands_played as usize, "band")),
+            ];
+            // Rows of tiles sized to the window (egui can't wrap framed boxes by itself).
+            let gap = ui.spacing().item_spacing.x;
+            let per_row = (((ui.available_width() + gap) / (TILE_W + 24.0 + gap)).floor() as usize).clamp(1, tiles.len());
+            for row in tiles.chunks(per_row) {
+                ui.horizontal(|ui| {
+                    for (label, value, sub) in row {
+                        tile(ui, label, value.clone(), sub.clone());
+                    }
+                });
+            }
             ui.add_space(12.0);
 
             // Plays per day (or per week for long ranges).
@@ -151,55 +164,65 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             });
 
-            ui.columns(2, |cols| {
-                card(&mut cols[0], "Top songs", "Most full listens in this period", |ui| ranks(app, ui, &data.top_tracks, false));
-                card(&mut cols[1], "Top bands", "Full listens across all their songs", |ui| {
+            let narrow = ui.available_width() < 720.0;
+            two_cards(ui, narrow, app, |ui, app| {
+                card(ui, "Top songs", "Most full listens in this period", |ui| ranks(app, ui, &data.top_tracks, false));
+            }, |ui, app| {
+                card(ui, "Top bands", "Full listens across all their songs", |ui| {
                     if data.top_bands.is_empty() {
                         ui.label(RichText::new("No bands yet.").color(theme::TEXT_3));
                     }
                     for (i, b) in data.top_bands.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{:>2}", i + 1)).color(theme::TEXT_3).monospace());
-                            let covers = app.lib.band(&b.band_key).map(|x| x.covers.clone()).unwrap_or_default();
-                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                            widgets::mosaic(ui, &mut app.images, &covers[..covers.len().min(1)], r, &b.band_key, 3);
-                            let name = ui.add(egui::Label::new(RichText::new(&b.band).strong()).sense(Sense::click()).truncate());
-                            if (resp.clicked() || name.clicked()) && app.lib.band(&b.band_key).is_some() {
-                                app.actions.push(Action::Go(Route::Band(b.band_key.clone())));
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} · {}", plural(b.listens as usize, "listen"), fmt_long(b.listen_time))).color(theme::TEXT_3).size(12.0));
-                            });
-                        });
+                        split_row(
+                            ui,
+                            |ui| {
+                                ui.label(RichText::new(format!("{:>2}", i + 1)).color(theme::TEXT_3).monospace());
+                                let covers = app.lib.band(&b.band_key).map(|x| x.covers.clone()).unwrap_or_default();
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                widgets::mosaic(ui, &mut app.images, &covers[..covers.len().min(1)], r, &b.band_key, 3);
+                                let name = ui.add(egui::Label::new(RichText::new(&b.band).strong()).sense(Sense::click()));
+                                if (resp.clicked() || name.clicked()) && app.lib.band(&b.band_key).is_some() {
+                                    app.actions.push(Action::Go(Route::Band(b.band_key.clone())));
+                                }
+                            },
+                            |ui| {
+                                let text = format!("{} · {}", plural(b.listens as usize, "listen"), fmt_long(b.listen_time));
+                                ui.label(RichText::new(text).color(theme::TEXT_3).size(12.0));
+                            },
+                        );
                     }
                 });
             });
-            ui.columns(2, |cols| {
-                card(&mut cols[0], "Skipped most", "Share of plays you skipped before 80% (at least 2 skips)", |ui| {
+            two_cards(ui, narrow, app, |ui, app| {
+                card(ui, "Skipped most", "Share of plays you skipped before 80% (at least 2 skips)", |ui| {
                     if data.most_skipped.is_empty() {
                         ui.label(RichText::new("No song has been skipped twice yet.").color(theme::TEXT_3));
                     }
                     ranks(app, ui, &data.most_skipped, true)
                 });
-                card(&mut cols[1], "Recently played", "Your last plays and how much of each you heard", |ui| {
+            }, |ui, app| {
+                card(ui, "Recently played", "Your last plays and how much of each you heard", |ui| {
                     for r in data.recent.iter().take(40) {
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                            let key = if r.online { r.thumbnail.clone().map(ImgKey::Web) } else if r.has_cover && r.present { Some(ImgKey::Thumb(r.track_id)) } else { None };
-                            widgets::image_or_placeholder(ui, &mut app.images, key, rect, &r.title, 3);
-                            ui.vertical(|ui| {
-                                ui.add(egui::Label::new(RichText::new(&r.title).size(12.5)).truncate());
-                                ui.label(RichText::new(format!("{} · {}", r.band, fmt_ago(r.started_at))).size(11.0).color(theme::TEXT_3));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        split_row(
+                            ui,
+                            |ui| {
+                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                let key = if r.online { r.thumbnail.clone().map(ImgKey::Web) } else if r.has_cover && r.present { Some(ImgKey::Thumb(r.track_id)) } else { None };
+                                widgets::image_or_placeholder(ui, &mut app.images, key, rect, &r.title, 3);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&r.title).size(12.5));
+                                    ui.label(RichText::new(format!("{} · {}", r.band, fmt_ago(r.started_at))).size(11.0).color(theme::TEXT_3));
+                                });
+                            },
+                            |ui| {
                                 let (label, color) = match r.outcome.as_str() {
                                     _ if r.fraction >= 0.8 => ("Listened", theme::GOOD),
                                     "skip" => ("Skipped", theme::BAD),
                                     _ => ("Partial", theme::TEXT_3),
                                 };
                                 ui.label(RichText::new(format!("{label} · {:.0}%", r.fraction * 100.0)).size(11.5).color(color));
-                            });
-                        });
+                            },
+                        );
                     }
                 });
             });
@@ -212,40 +235,59 @@ fn ranks(app: &mut App, ui: &mut Ui, list: &[TrackRank], skips: bool) {
         ui.label(RichText::new("Nothing played to 80% yet.").color(theme::TEXT_3));
     }
     for (i, t) in list.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{:>2}", i + 1)).color(theme::TEXT_3).monospace());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-            let key = if t.online { t.thumbnail.clone().map(ImgKey::Web) } else if t.has_cover && t.present { Some(ImgKey::Thumb(t.id)) } else { None };
-            widgets::image_or_placeholder(ui, &mut app.images, key, rect, &t.title, 3);
-            ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(&t.title).size(12.5).strong()).truncate());
-                ui.label(RichText::new(&t.band).size(11.0).color(theme::TEXT_3));
-            });
-            if resp.on_hover_text("Play").clicked() {
-                if t.online {
-                    if let Some(v) = &t.video_id {
-                        app.actions.push(Action::PlayNow(Item::Online(OnlineItem {
-                            video_id: v.clone(),
-                            title: t.title.clone(),
-                            artist: t.band.clone(),
-                            album: None,
-                            duration: None,
-                            thumbnail: t.thumbnail.clone(),
-                            thumbnail_large: t.thumbnail.clone(),
-                        })));
-                    }
-                } else if t.present {
-                    app.actions.push(Action::PlayNow(Item::Local { id: t.id }));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let mut play = false;
+        split_row(
+            ui,
+            |ui| {
+                ui.label(RichText::new(format!("{:>2}", i + 1)).color(theme::TEXT_3).monospace());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                let key = if t.online { t.thumbnail.clone().map(ImgKey::Web) } else if t.has_cover && t.present { Some(ImgKey::Thumb(t.id)) } else { None };
+                widgets::image_or_placeholder(ui, &mut app.images, key, rect, &t.title, 3);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&t.title).size(12.5).strong());
+                    ui.label(RichText::new(&t.band).size(11.0).color(theme::TEXT_3));
+                });
+                play = resp.on_hover_text("Play").clicked();
+            },
+            |ui| {
                 let text = if skips {
                     format!("{} of {} skipped", t.skips, t.plays)
                 } else {
                     format!("{} · {}", plural(t.listens as usize, "listen"), fmt_time(t.listen_time))
                 };
                 ui.label(RichText::new(text).color(theme::TEXT_3).size(12.0));
-            });
+            },
+        );
+        if play {
+            if t.online {
+                if let Some(v) = &t.video_id {
+                    app.actions.push(Action::PlayNow(Item::Online(OnlineItem {
+                        video_id: v.clone(),
+                        title: t.title.clone(),
+                        artist: t.band.clone(),
+                        album: None,
+                        duration: None,
+                        thumbnail: t.thumbnail.clone(),
+                        thumbnail_large: t.thumbnail.clone(),
+                    })));
+                }
+            } else if t.present {
+                app.actions.push(Action::PlayNow(Item::Local { id: t.id }));
+            }
+        }
+    }
+}
+
+/// Two cards next to each other, or one under the other when the window is narrow.
+fn two_cards(ui: &mut Ui, narrow: bool, app: &mut App, a: impl FnOnce(&mut Ui, &mut App), b: impl FnOnce(&mut Ui, &mut App)) {
+    if narrow {
+        a(ui, app);
+        b(ui, app);
+    } else {
+        ui.columns(2, |cols| {
+            let (left, right) = cols.split_at_mut(1);
+            a(&mut left[0], app);
+            b(&mut right[0], app);
         });
     }
 }
