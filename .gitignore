@@ -1,5 +1,5 @@
-src-tauri/target/
-src-tauri/gen/
+/target/
+src-tauri/
 node_modules/
 *.log
 *.playr-tmp

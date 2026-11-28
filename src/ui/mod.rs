@@ -1,0 +1,475 @@
+//! The native interface (egui). Nothing is drawn unless something changed: while idle the app
+//! sleeps, while playing it redraws a few times a second for the progress bar.
+
+mod actions;
+mod bands;
+mod dialogs;
+mod images;
+mod keys;
+mod playerbar;
+mod queue;
+mod search;
+mod settings_view;
+mod sidebar;
+mod songs;
+mod stats_view;
+mod theme;
+mod toasts;
+mod tracklist;
+mod viz;
+mod widgets;
+
+pub use actions::Action;
+
+use crate::app_state::Core;
+use crate::jobs::Job;
+use crate::model::Library;
+use crate::player::{Player, Status};
+use crate::settings::Settings;
+use crate::{api, db};
+use images::Images;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "name", content = "param", rename_all = "camelCase")]
+pub enum Route {
+    Songs,
+    Bands,
+    Band(String),
+    Playlist(i64),
+    Stats,
+    Settings,
+}
+
+/// Interface preferences remembered between runs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiPrefs {
+    pub queue_open: bool,
+    pub viz_open: bool,
+    pub viz_mode: String,
+    pub viz_height: f32,
+    /// Sort per list kind ("all", "band", "playlist") → (key, descending).
+    pub sorts: HashMap<String, (String, bool)>,
+    pub band_sort: String,
+    pub card_size: f32,
+    pub route: Option<Route>,
+    pub dismissed_merges: HashSet<String>,
+    pub sidebar_width: f32,
+    pub queue_width: f32,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        UiPrefs {
+            queue_open: false,
+            viz_open: false,
+            viz_mode: "bars".into(),
+            viz_height: 120.0,
+            sorts: HashMap::new(),
+            band_sort: "name".into(),
+            card_size: 150.0,
+            route: None,
+            dismissed_merges: HashSet::new(),
+            sidebar_width: 220.0,
+            queue_width: 320.0,
+        }
+    }
+}
+
+type Done = Box<dyn FnOnce(&mut App) + Send>;
+
+pub struct App {
+    pub core: Arc<Core>,
+    pub player: Player,
+    pub lib: Arc<Library>,
+    pub settings: Settings,
+    pub images: Images,
+    pub prefs: UiPrefs,
+    pub route: Route,
+    back_stack: Vec<Route>,
+    pub actions: Vec<Action>,
+    tasks_tx: mpsc::Sender<Done>,
+    tasks_rx: mpsc::Receiver<Done>,
+    pub ctx: egui::Context,
+    pub songs: songs::SongsView,
+    pub bands_view: bands::BandsView,
+    pub stats_view: stats_view::StatsView,
+    pub settings_view: settings_view::SettingsView,
+    pub search: search::Search,
+    pub dialogs: dialogs::Dialogs,
+    pub toasts: toasts::Toasts,
+    pub jobs: Vec<Job>,
+    pub jobs_open: bool,
+    pub viz: viz::Viz,
+    pub bar: playerbar::Bar,
+    /// Scroll the queue to the playing song on its next draw.
+    pub queue_scroll: bool,
+    pub scanning: bool,
+    pub scan_progress: Option<(u64, u64)>,
+    pub has_ytdlp: bool,
+    pub has_ffmpeg: bool,
+    title: String,
+    prefs_dirty: bool,
+    applied_style: (String, String, f64),
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, core: Arc<Core>) -> App {
+        let ctx = cc.egui_ctx.clone();
+        ctx.options_mut(|o| {
+            // Ctrl+Q is the queue here, and zoom goes through our own (saved) setting.
+            o.quit_shortcuts.clear();
+            o.zoom_with_keyboard = false;
+            // Textures live on the GPU only; no CPU-side copies.
+            o.reduce_texture_memory = true;
+        });
+        {
+            let ctx = ctx.clone();
+            core.events.set_waker(move || ctx.request_repaint());
+        }
+        let snap = core.snapshot();
+        let need_cjk = theme::has_cjk(
+            snap.tracks
+                .iter()
+                .flat_map(|t| [t.title.as_str(), t.band.as_str()])
+                .chain(snap.playlists.iter().map(|p| p.name.as_str())),
+        );
+        theme::install_fonts(&ctx, need_cjk);
+        let settings = core.settings.read().clone();
+        theme::apply(&ctx, &settings.accent, &settings.shape);
+        ctx.set_zoom_factor(settings.ui_zoom.clamp(0.6, 2.5) as f32);
+
+        let lib = Arc::new(Library::new(snap));
+        let waker_ctx = ctx.clone();
+        let mut player = Player::new(core.clone(), move || waker_ctx.request_repaint());
+        player.set_library(lib.clone());
+        player.restore();
+
+        let prefs: UiPrefs = db::kv_get(&core.db.lock(), "ui")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        let tools = core.tools.read().clone();
+        let route = if lib.tracks().is_empty() && settings.library_folders.is_empty() {
+            Route::Settings
+        } else {
+            match prefs.route.clone() {
+                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings)) => r,
+                None => Route::Bands,
+            }
+        };
+        let (tasks_tx, tasks_rx) = mpsc::channel();
+        let mut app = App {
+            images: Images::new(core.clone(), ctx.clone()),
+            jobs: core.jobs.list(),
+            core,
+            player,
+            lib,
+            settings: settings.clone(),
+            prefs,
+            route: Route::Bands,
+            back_stack: Vec::new(),
+            actions: Vec::new(),
+            tasks_tx,
+            tasks_rx,
+            ctx,
+            songs: songs::SongsView::default(),
+            bands_view: bands::BandsView::default(),
+            stats_view: stats_view::StatsView::default(),
+            settings_view: settings_view::SettingsView::default(),
+            search: search::Search::default(),
+            dialogs: dialogs::Dialogs::default(),
+            toasts: toasts::Toasts::default(),
+            jobs_open: false,
+            viz: viz::Viz::default(),
+            bar: playerbar::Bar::default(),
+            queue_scroll: false,
+            scanning: false,
+            scan_progress: None,
+            has_ytdlp: tools.ytdlp.is_some(),
+            has_ffmpeg: tools.ffmpeg.is_some(),
+            title: String::new(),
+            prefs_dirty: false,
+            applied_style: (settings.accent.clone(), settings.shape.clone(), settings.ui_zoom),
+        };
+        app.go(route);
+        app.back_stack.clear();
+        app
+    }
+
+    /// Runs `work` on a worker thread, then `done` with its result on the interface thread.
+    pub fn spawn<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+        let tx = self.tasks_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(Box::new(move |app: &mut App| done(app, result)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs `work` with the core on a worker thread, then `done` on the interface thread.
+    pub fn spawn_core<T: Send + 'static>(&self, work: impl FnOnce(&Arc<Core>) -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+        let core = self.core.clone();
+        self.spawn(move || work(&core), done);
+    }
+
+    /// Runs a library call in the background and reports failures as a toast.
+    pub fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Arc<Core>) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let core = self.core.clone();
+        self.spawn(move || work(&core), move |app, r| match r {
+            Ok(v) => done(app, v),
+            Err(e) => app.toasts.error(e),
+        });
+    }
+
+    pub fn go(&mut self, route: Route) {
+        if route == self.route {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.route, route.clone());
+        self.back_stack.push(prev);
+        if self.back_stack.len() > 50 {
+            self.back_stack.remove(0);
+        }
+        self.prefs.route = Some(route.clone());
+        self.prefs_dirty = true;
+        self.on_route_changed();
+    }
+
+    pub fn back(&mut self) {
+        if let Some(r) = self.back_stack.pop() {
+            self.route = r.clone();
+            self.prefs.route = Some(r);
+            self.prefs_dirty = true;
+            self.on_route_changed();
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    fn on_route_changed(&mut self) {
+        match self.route.clone() {
+            Route::Songs | Route::Band(_) | Route::Playlist(_) => self.songs.open(&self.route),
+            Route::Stats => stats_view::load(self),
+            Route::Settings => settings_view::opened(self),
+            Route::Bands => {}
+        }
+    }
+
+    pub fn save_prefs(&mut self) {
+        self.prefs_dirty = true;
+    }
+
+    pub fn update_settings(&mut self, patch: serde_json::Value) {
+        self.run(move |core| api::update_settings(core, patch), |app, s| app.set_settings(s));
+    }
+
+    pub fn set_settings(&mut self, s: Settings) {
+        let style = (s.accent.clone(), s.shape.clone(), s.ui_zoom);
+        if style != self.applied_style {
+            theme::apply(&self.ctx, &s.accent, &s.shape);
+            self.ctx.set_zoom_factor(s.ui_zoom.clamp(0.6, 2.5) as f32);
+            self.applied_style = style;
+        }
+        self.settings = s;
+    }
+
+    fn reload_library(&mut self, stats_only: bool) {
+        let snap = self.core.snapshot();
+        let lib = if stats_only { self.lib.with_stats(snap) } else { Library::new(snap) };
+        self.lib = Arc::new(lib);
+        self.player.set_library(self.lib.clone());
+        self.songs.library_changed();
+    }
+
+    fn handle_core_events(&mut self) {
+        let mut library = false;
+        let mut stats = false;
+        for (name, payload) in self.core.events.drain() {
+            match name.as_str() {
+                "library-updated" => library = true,
+                "stats-updated" => stats = true,
+                "scan-state" => {
+                    self.scanning = payload.as_bool().unwrap_or(false);
+                    if !self.scanning {
+                        self.scan_progress = None;
+                    }
+                }
+                "scan-progress" => {
+                    let done = payload["done"].as_u64().unwrap_or(0);
+                    let total = payload["total"].as_u64().unwrap_or(0);
+                    self.scan_progress = Some((done, total));
+                }
+                "scan-report" => {
+                    let added = payload["added"].as_u64().unwrap_or(0);
+                    let removed = payload["removed"].as_u64().unwrap_or(0);
+                    if added > 0 || removed > 0 {
+                        let mut parts = Vec::new();
+                        if added > 0 {
+                            parts.push(format!("{added} new"));
+                        }
+                        if removed > 0 {
+                            parts.push(format!("{removed} removed"));
+                        }
+                        self.toasts.info(format!("Library updated: {}", parts.join(", ")));
+                    }
+                }
+                "toast" => {
+                    let msg = payload["message"].as_str().unwrap_or("").to_string();
+                    if payload["kind"].as_str() == Some("error") {
+                        self.toasts.error(msg);
+                    } else {
+                        self.toasts.info(msg);
+                    }
+                }
+                "jobs-updated" => {
+                    let jobs: Vec<Job> = serde_json::from_value(payload).unwrap_or_default();
+                    for j in &jobs {
+                        let was = self.jobs.iter().find(|o| o.id == j.id).map(|o| o.status.clone());
+                        if was.as_deref() == Some("running") && j.status != "running" {
+                            if j.status == "done" {
+                                self.toasts.success(format!("{} — {}", j.title, j.message));
+                            } else if j.status == "error" {
+                                self.toasts.error(format!("{}: {}", j.title, j.message));
+                            }
+                        }
+                    }
+                    self.jobs = jobs;
+                }
+                _ => {}
+            }
+        }
+        if library {
+            self.reload_library(false);
+        } else if stats {
+            self.reload_library(true);
+        }
+        if library || stats {
+            if self.route == Route::Stats {
+                stats_view::load(self);
+            }
+        }
+    }
+
+    fn update_title(&mut self) {
+        let title = match self.player.current() {
+            Some(q) => {
+                let (t, b) = actions::item_title(&self.lib, &q.item);
+                if b.is_empty() { format!("{t} · Playr") } else { format!("{t} — {b} · Playr") }
+            }
+            None => "Playr".into(),
+        };
+        if title != self.title {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    fn schedule_repaint(&self) {
+        let visible = !self.ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let ms = match self.player.status {
+            Status::Playing if self.prefs.viz_open && visible => 33,
+            Status::Loading => 120,
+            Status::Playing if self.player.buffering() => 120,
+            // Progress bar and clock; while minimized only stats bookkeeping needs a tick.
+            Status::Playing => {
+                if visible {
+                    250
+                } else {
+                    1000
+                }
+            }
+            _ => 0,
+        };
+        if ms > 0 {
+            self.ctx.request_repaint_after(Duration::from_millis(ms));
+        }
+        if let Some(next) = self.toasts.next_expiry() {
+            self.ctx.request_repaint_after(next);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Runs even while minimized, so songs keep advancing and plays keep being counted.
+        self.player.tick();
+        for n in self.player.notices.drain(..) {
+            match n {
+                crate::player::Notice::Info(m) => self.toasts.info(m),
+                crate::player::Notice::Error(m) => self.toasts.error(m),
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        while let Ok(done) = self.tasks_rx.try_recv() {
+            done(self);
+        }
+        self.handle_core_events();
+        self.images.begin_frame(&ctx);
+        self.update_title();
+        keys::handle(self, &ctx);
+
+        playerbar::show(self, ui);
+        if self.prefs.viz_open {
+            viz::show(self, ui);
+        }
+        sidebar::show(self, ui);
+        if self.prefs.queue_open {
+            queue::show(self, ui);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG))
+            .show(ui, |ui| {
+                search::top_bar(self, ui);
+                match self.route.clone() {
+                    Route::Songs | Route::Band(_) | Route::Playlist(_) => songs::show(self, ui),
+                    Route::Bands => bands::show(self, ui),
+                    Route::Stats => stats_view::show(self, ui),
+                    Route::Settings => settings_view::show(self, ui),
+                }
+            });
+        search::results_popup(self, &ctx);
+        dialogs::show(self, &ctx);
+        if self.jobs_open {
+            toasts::jobs_window(self, &ctx);
+        }
+        toasts::show(self, &ctx);
+
+        let actions = std::mem::take(&mut self.actions);
+        for a in actions {
+            actions::apply(self, a);
+        }
+        if self.prefs_dirty {
+            self.prefs_dirty = false;
+            if let Ok(json) = serde_json::to_string(&self.prefs) {
+                let core = self.core.clone();
+                std::thread::spawn(move || {
+                    let _ = db::kv_set(&core.db.lock(), "ui", &json);
+                });
+            }
+        }
+        self.schedule_repaint();
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.player.shutdown();
+        if let Ok(json) = serde_json::to_string(&self.prefs) {
+            let _ = db::kv_set(&self.core.db.lock(), "ui", &json);
+        }
+    }
+}

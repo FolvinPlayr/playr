@@ -1,0 +1,375 @@
+//! Settings: everything is saved as soon as it changes.
+
+use super::actions::{self, Action};
+use super::keys;
+use super::theme;
+use super::{App, Route};
+use crate::api;
+use crate::tools::ToolStatus;
+use egui::{Color32, RichText, Ui};
+use serde_json::json;
+
+#[derive(Default)]
+pub struct SettingsView {
+    tools: Option<Vec<ToolStatus>>,
+    checking: bool,
+    ytdlp_update: Option<String>,
+}
+
+pub fn opened(app: &mut App) {
+    check_tools(app);
+}
+
+fn check_tools(app: &mut App) {
+    app.settings_view.checking = true;
+    app.run(|core| api::check_tools(core), |app, tools| {
+        app.has_ytdlp = tools.iter().any(|t| t.name == "yt-dlp" && t.path.is_some());
+        app.has_ffmpeg = tools.iter().any(|t| t.name == "ffmpeg" && t.path.is_some());
+        app.player.engine.set_ffmpeg(app.core.tools.read().ffmpeg.clone());
+        app.settings_view.tools = Some(tools);
+        app.settings_view.checking = false;
+    });
+}
+
+fn section(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE.fill(theme::SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).size(15.0).strong());
+        if !sub.is_empty() {
+            ui.label(RichText::new(sub).size(12.0).color(theme::TEXT_3));
+        }
+        ui.add_space(8.0);
+        add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+fn row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() * 0.5).min(380.0));
+            ui.label(label);
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_3));
+            }
+        });
+        add(ui);
+    });
+    ui.add_space(6.0);
+}
+
+fn choice(app: &mut App, ui: &mut Ui, id: &str, key: &str, current: &str, options: &[(&str, &str)]) {
+    let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| *l).unwrap_or(current);
+    egui::ComboBox::from_id_salt(id).selected_text(label).width(240.0).show_ui(ui, |ui| {
+        for (v, l) in options {
+            if ui.selectable_label(current == *v, *l).clicked() {
+                app.update_settings(json!({ key: v }));
+            }
+        }
+    });
+}
+
+fn toggle(app: &mut App, ui: &mut Ui, key: &str, value: bool) {
+    let mut v = value;
+    if ui.checkbox(&mut v, "").changed() {
+        app.update_settings(json!({ key: v }));
+    }
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let s = app.settings.clone();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("settings").show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 10, bottom: 18 }).show(ui, |ui| {
+            ui.set_max_width(900.0);
+            ui.label(RichText::new("Settings").size(24.0).strong());
+            ui.label(RichText::new("Everything is saved as soon as you change it.").color(theme::TEXT_3));
+            ui.add_space(12.0);
+
+            section(ui, "Music folders", "Playr scans these folders (and their sub-folders) for music.", |ui| {
+                if s.library_folders.is_empty() {
+                    ui.label(RichText::new("No folders yet.").color(theme::TEXT_3));
+                }
+                for f in &s.library_folders {
+                    ui.horizontal(|ui| {
+                        ui.label("📁");
+                        ui.label(f);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Remove").on_hover_text("Remove from library (files stay on disk)").clicked() {
+                                app.actions.push(Action::RemoveLibraryFolder(f.clone()));
+                            }
+                            if ui.small_button("Open").clicked() {
+                                app.actions.push(Action::OpenFolder(f.clone()));
+                            }
+                        });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("＋ Add music folder").color(Color32::WHITE)).fill(accent.main)).clicked() {
+                        app.actions.push(Action::AddLibraryFolder);
+                    }
+                    if ui.button("⟳ Rescan now").clicked() {
+                        app.actions.push(Action::Rescan);
+                    }
+                    if app.scanning {
+                        ui.spinner();
+                    }
+                });
+            });
+
+            section(ui, "Folder playlists", "A folder playlist shows exactly what's in its folders — add or delete files and it updates by itself.", |ui| {
+                let lib = app.lib.clone();
+                if lib.snap.playlists.is_empty() {
+                    ui.label(RichText::new("No folder playlists yet.").color(theme::TEXT_3));
+                }
+                for p in &lib.snap.playlists {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&p.name).strong());
+                        ui.label(RichText::new(format!("{} · {}", actions::plural(p.track_ids.len(), "song"), actions::plural(p.folders.len(), "folder"))).color(theme::TEXT_3).size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Remove playlist").clicked() {
+                                app.actions.push(Action::RemovePlaylist(p.id));
+                            }
+                            if ui.small_button("Open playlist").clicked() {
+                                app.actions.push(Action::Go(Route::Playlist(p.id)));
+                            }
+                        });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("New playlist from folders…").clicked() {
+                        app.actions.push(Action::AddPlaylist);
+                    }
+                    if ui.button("Make every sub-folder a playlist…").clicked() {
+                        app.actions.push(Action::AddSubfolderPlaylists);
+                    }
+                });
+            });
+
+            section(ui, "File names", "", |ui| {
+                row(ui, "Prefer the Artist tag", "Use the Artist tag inside the file instead of the file name when a file has one.", |ui| toggle(app, ui, "preferTagArtist", s.prefer_tag_artist));
+                row(ui, "Name style", "Used when downloading and when renaming files from their tags.", |ui| {
+                    choice(app, ui, "name-style", "nameStyle", &s.name_style, &[
+                        ("band_title", "BAND song name (ALESTORM drink)"),
+                        ("band_dash_title", "Band - Song (Alestorm - Drink)"),
+                        ("title", "Song name only"),
+                    ])
+                });
+            });
+
+            section(ui, "Shuffle & ratings", "", |ui| {
+                row(ui, "Smart shuffle", "Songs you like (higher rating) come up sooner and more often.", |ui| toggle(app, ui, "smartShuffle", s.smart_shuffle));
+                ui.label(
+                    RichText::new("How ratings work: every song starts at 3★. Listening to 80% or more raises it, skipping early lowers it. Setting stars yourself gives a starting point that your listening keeps fine-tuning.")
+                        .size(12.0)
+                        .color(theme::TEXT_3),
+                );
+            });
+
+            section(ui, "Appearance", "", |ui| {
+                row(ui, "Accent colour", "", |ui| {
+                    for (id, label) in theme::ACCENTS {
+                        let c = theme::accent(id).main;
+                        let sel = s.accent == id;
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 10.0, c);
+                        if sel {
+                            ui.painter().circle_stroke(r.center(), 12.0, (2.0, theme::TEXT));
+                        }
+                        if resp.on_hover_text(label).clicked() {
+                            app.update_settings(json!({ "accent": id }));
+                        }
+                    }
+                });
+                row(ui, "Corners", "How round buttons, cards and panels are.", |ui| {
+                    for (id, label) in [("rounded", "Rounded"), ("soft", "Soft"), ("sharp", "Sharp"), ("square", "Square")] {
+                        if ui.selectable_label(s.shape == id, label).clicked() {
+                            app.update_settings(json!({ "shape": id }));
+                        }
+                    }
+                });
+                row(ui, "Interface size", "Ctrl + / Ctrl − / Ctrl 0", |ui| {
+                    let mut z = (s.ui_zoom * 100.0).round() as f32;
+                    let r = ui.add(egui::Slider::new(&mut z, 60.0..=200.0).step_by(5.0).suffix("%"));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        app.update_settings(json!({ "uiZoom": (z / 100.0) as f64 }));
+                    }
+                });
+            });
+
+            section(ui, "Downloads & converting", "", |ui| {
+                row(ui, "Download format", "MP3 plays everywhere. “Original” keeps YouTube's audio as it is (no re-encoding).", |ui| {
+                    choice(app, ui, "dl-format", "downloadFormat", &s.download_format, &[("mp3", "MP3"), ("original", "Original quality")])
+                });
+                row(ui, "MP3 quality", "For downloads and conversions.", |ui| {
+                    choice(app, ui, "mp3-q", "mp3Quality", &s.mp3_quality, &[
+                        ("v0", "Best (VBR ~245 kbps)"),
+                        ("320", "320 kbps"),
+                        ("256", "256 kbps"),
+                        ("192", "192 kbps"),
+                        ("128", "128 kbps"),
+                    ])
+                });
+                row(ui, "Embed cover art", "Save the album art into downloaded files.", |ui| toggle(app, ui, "embedCover", s.embed_cover));
+                row(ui, "Delete the original after converting", "So converted songs don't show up twice (it goes to the Recycle Bin).", |ui| {
+                    toggle(app, ui, "deleteOriginalAfterConvert", s.delete_original_after_convert)
+                });
+            });
+
+            section(ui, "Tools", "Playr uses yt-dlp for YouTube Music and ffmpeg for converting and some formats.", |ui| {
+                match &app.settings_view.tools.clone() {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking…");
+                        });
+                    }
+                    Some(tools) => {
+                        for t in tools {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&t.name).strong());
+                                match &t.path {
+                                    Some(p) => {
+                                        ui.label(RichText::new("✔").color(theme::GOOD));
+                                        ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::TEXT_2));
+                                        ui.label(RichText::new(p).color(theme::TEXT_3).size(11.5));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::WARN));
+                                    }
+                                }
+                                let key = match t.name.as_str() {
+                                    "yt-dlp" => Some("ytdlpPath"),
+                                    "ffmpeg" => Some("ffmpegPath"),
+                                    _ => None,
+                                };
+                                if let Some(key) = key {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let custom = if key == "ytdlpPath" { s.ytdlp_path.is_some() } else { s.ffmpeg_path.is_some() };
+                                        if custom && ui.small_button("Find automatically").clicked() {
+                                            app.update_settings(json!({ key: null }));
+                                            check_tools(app);
+                                        }
+                                        if ui.small_button("Locate…").clicked() {
+                                            let key = key.to_string();
+                                            app.spawn(|| api::pick_file(Some("Locate the program".into()), false), move |app, p| {
+                                                if let Some(p) = p {
+                                                    app.update_settings(json!({ key: p }));
+                                                    check_tools(app);
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Re-check").clicked() {
+                        check_tools(app);
+                    }
+                    if app.has_ytdlp && ui.button("Update yt-dlp").on_hover_text("If YouTube playback stops working one day, updating yt-dlp usually fixes it.").clicked() {
+                        app.settings_view.ytdlp_update = Some("Updating…".into());
+                        app.run(|core| api::update_ytdlp(core), |app, out| app.settings_view.ytdlp_update = Some(out));
+                    }
+                });
+                if let Some(out) = &app.settings_view.ytdlp_update {
+                    ui.label(RichText::new(out).monospace().size(11.5).color(theme::TEXT_3));
+                }
+            });
+
+            section(ui, "Merged bands", "Band names you told Playr to treat as another band.", |ui| {
+                let aliases = app.lib.snap.aliases.clone();
+                if aliases.is_empty() {
+                    ui.label(RichText::new("None. Merge typo variants from the Bands page.").color(theme::TEXT_3));
+                }
+                for a in aliases {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&a.alias_key).color(theme::TEXT_2));
+                        ui.label("→");
+                        ui.label(RichText::new(&a.target_name).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Undo").clicked() {
+                                app.actions.push(Action::Unmerge(a.alias_key.clone()));
+                            }
+                        });
+                    });
+                }
+            });
+
+            section(ui, "Keyboard shortcuts", "Click a shortcut, then press the new keys. Right-click to remove one.", |ui| shortcuts(app, ui));
+
+            ui.label(RichText::new(format!("Playr {} · data in {}", env!("CARGO_PKG_VERSION"), crate::util::path_str(&app.core.data_dir))).size(11.5).color(theme::TEXT_3));
+        });
+    });
+}
+
+fn shortcuts(app: &mut App, ui: &mut Ui) {
+    let capture = keys::CAPTURE.lock().clone();
+    // Record the next key press for the shortcut being changed.
+    if let Some((id, idx)) = &capture {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, mods)) = pressed {
+            *keys::CAPTURE.lock() = None;
+            if key != egui::Key::Escape {
+                if let Some(combo) = keys::combo_of(mods, key) {
+                    let mut list = keys::bindings(app, id);
+                    match idx {
+                        Some(i) if *i < list.len() => list[*i] = combo,
+                        _ => list.push(combo),
+                    }
+                    let mut map = app.settings.keybinds.clone();
+                    map.insert(id.clone(), list);
+                    app.update_settings(json!({ "keybinds": map }));
+                }
+            }
+        }
+    }
+    egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+        for (id, label, _) in keys::ACTIONS {
+            ui.label(*label);
+            ui.horizontal(|ui| {
+                let list = keys::bindings(app, id);
+                for (i, combo) in list.iter().enumerate() {
+                    let listening = capture.as_ref().is_some_and(|(cid, ci)| cid == id && *ci == Some(i));
+                    let text = if listening { "Press keys…".to_string() } else { keys::pretty(combo) };
+                    let resp = ui.add(egui::Button::new(RichText::new(text).monospace().size(12.0)).small());
+                    if resp.clicked() {
+                        *keys::CAPTURE.lock() = Some((id.to_string(), Some(i)));
+                    }
+                    let id_s = id.to_string();
+                    resp.on_hover_text("Click, then press the new keys").context_menu(|ui| {
+                        if ui.button("Remove this shortcut").clicked() {
+                            let mut l = keys::bindings(app, &id_s);
+                            l.remove(i);
+                            let mut map = app.settings.keybinds.clone();
+                            map.insert(id_s.clone(), l);
+                            app.update_settings(json!({ "keybinds": map }));
+                            ui.close();
+                        }
+                    });
+                }
+                let adding = capture.as_ref().is_some_and(|(cid, ci)| cid == id && ci.is_none());
+                if ui.small_button(if adding { "Press keys…" } else { "+" }).on_hover_text("Add another shortcut").clicked() {
+                    *keys::CAPTURE.lock() = Some((id.to_string(), None));
+                }
+                if app.settings.keybinds.contains_key(*id) && ui.small_button("↺").on_hover_text("Back to default").clicked() {
+                    let mut map = app.settings.keybinds.clone();
+                    map.remove(*id);
+                    app.update_settings(json!({ "keybinds": map }));
+                }
+            });
+            ui.end_row();
+        }
+    });
+    if !app.settings.keybinds.is_empty() && ui.button("Reset all to defaults").clicked() {
+        app.update_settings(json!({ "keybinds": {} }));
+        app.toasts.success("Shortcuts reset");
+    }
+}

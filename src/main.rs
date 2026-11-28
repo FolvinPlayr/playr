@@ -1,0 +1,69 @@
+// No console window in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod app_state;
+mod audio;
+mod covers;
+mod db;
+mod events;
+mod extras;
+mod fileops;
+mod history;
+mod jobs;
+mod library;
+mod model;
+mod naming;
+mod player;
+mod settings;
+mod stats;
+mod tags;
+mod tools;
+mod ui;
+mod util;
+mod watcher;
+mod youtube;
+
+use app_state::Core;
+
+fn main() {
+    let core = match Core::init() {
+        Ok(c) => c,
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("Playr")
+                .set_description(format!("Playr couldn't start: {e:#}"))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            return;
+        }
+    };
+    core.start();
+
+    let icon = image::load_from_memory(include_bytes!("../assets/icons/128x128.png"))
+        .ok()
+        .map(|img| {
+            let img = img.to_rgba8();
+            let (w, h) = img.dimensions();
+            egui::IconData { rgba: img.into_raw(), width: w, height: h }
+        });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Playr")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([560.0, 420.0])
+        .with_app_id("playr");
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        ..Default::default()
+    };
+    let exit_core = core.clone();
+    let result = eframe::run_native("Playr", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, core)))));
+    exit_core.on_exit();
+    if let Err(e) = result {
+        eprintln!("Playr stopped: {e}");
+    }
+}

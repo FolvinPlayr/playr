@@ -1,0 +1,767 @@
+//! Modal dialogs: confirm, prompt, tag editor, convert, download, song info, merge band,
+//! folder picker and online cover picker.
+
+use super::actions::{self, plural, Action};
+use super::images::ImgKey;
+use super::theme;
+use super::widgets::{self, fmt_ago, fmt_time};
+use super::App;
+use crate::api::{self, FolderOption, TagsOut, TrackDetails};
+use crate::extras::CoverSuggestion;
+use crate::fileops::TagWriteRequest;
+use crate::model::norm;
+use crate::player::OnlineItem;
+use crate::settings::Settings;
+use crate::tags::TagEdit;
+use egui::{Color32, RichText, Ui, Vec2};
+
+pub enum PromptKind {
+    RenameTrack(i64),
+    RenamePlaylist(i64),
+    NewPlaylist(Vec<String>),
+}
+
+pub enum CoverTarget {
+    Playlist(i64),
+    /// Picked image goes into the open tag editor.
+    Tags,
+}
+
+const FIELDS: [(&str, &str); 8] = [
+    ("title", "Title"),
+    ("artist", "Artist / band"),
+    ("album", "Album"),
+    ("albumArtist", "Album artist"),
+    ("genre", "Genre"),
+    ("year", "Year"),
+    ("track", "Track #"),
+    ("comment", "Comment"),
+];
+
+pub struct TagEditor {
+    ids: Vec<i64>,
+    files: Option<Vec<TagsOut>>,
+    /// Field values as first loaded (None = differs between files) and as edited now.
+    original: Vec<Option<String>>,
+    values: Vec<String>,
+    /// "keep" | "remove" | path to a new image
+    cover: String,
+    file_name: String,
+    fill_from_names: bool,
+    rename_from_tags: bool,
+    saving: bool,
+}
+
+pub enum Dialog {
+    Confirm { title: String, message: String, confirm: String, danger: bool, action: Action },
+    Prompt { title: String, label: String, value: String, suffix: String, hint: String, confirm: String, kind: PromptKind, focused: bool },
+    Convert { ids: Vec<i64>, quality: String, delete_original: bool },
+    Tags(Box<TagEditor>),
+    Info { id: i64, details: Option<Box<TrackDetails>> },
+    Merge { from: String, filter: String },
+    Folders { ids: Vec<i64>, copy: bool, options: Option<Vec<FolderOption>>, filter: String },
+    Download { item: OnlineItem, name: String, folder: String, format: String, embed: bool, options: Option<Vec<FolderOption>> },
+    Covers { artist: String, title: String, query: String, results: Option<Vec<CoverSuggestion>>, target: CoverTarget, busy: bool },
+}
+
+impl Dialog {
+    pub fn confirm(title: impl Into<String>, message: String, confirm: impl Into<String>, danger: bool, action: Action) -> Dialog {
+        Dialog::Confirm { title: title.into(), message, confirm: confirm.into(), danger, action }
+    }
+
+    pub fn prompt(title: &str, label: &str, value: String, suffix: String, hint: &str, confirm: &str, kind: PromptKind) -> Dialog {
+        Dialog::Prompt { title: title.into(), label: label.into(), value, suffix, hint: hint.into(), confirm: confirm.into(), kind, focused: false }
+    }
+
+    pub fn convert(ids: Vec<i64>, s: &Settings) -> Dialog {
+        Dialog::Convert { ids, quality: s.mp3_quality.clone(), delete_original: s.delete_original_after_convert }
+    }
+
+    pub fn merge(from: String) -> Dialog {
+        Dialog::Merge { from, filter: String::new() }
+    }
+
+    pub fn cover_picker(artist: String, title: String, target: CoverTarget) -> Dialog {
+        let query = if title.is_empty() { artist.clone() } else { format!("{artist} {title}") };
+        Dialog::Covers { artist, title, query, results: None, target, busy: false }
+    }
+}
+
+#[derive(Default)]
+pub struct Dialogs {
+    stack: Vec<Dialog>,
+}
+
+impl Dialogs {
+    pub fn push(&mut self, d: Dialog) {
+        self.stack.push(d);
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.stack.is_empty()
+    }
+}
+
+pub fn open_tags(app: &mut App, ids: Vec<i64>) {
+    let ed = TagEditor {
+        ids: ids.clone(),
+        files: None,
+        original: vec![None; FIELDS.len()],
+        values: vec![String::new(); FIELDS.len()],
+        cover: "keep".into(),
+        file_name: String::new(),
+        fill_from_names: false,
+        rename_from_tags: false,
+        saving: false,
+    };
+    app.dialogs.push(Dialog::Tags(Box::new(ed)));
+    app.run(move |core| api::read_tags(core, ids), |app, files| {
+        if let Some(Dialog::Tags(ed)) = app.dialogs.stack.iter_mut().find(|d| matches!(d, Dialog::Tags(_))) {
+            let get = |f: &TagsOut, k: &str| -> String {
+                let i = &f.info;
+                match k {
+                    "title" => i.title.clone(),
+                    "artist" => i.artist.clone(),
+                    "album" => i.album.clone(),
+                    "albumArtist" => i.album_artist.clone(),
+                    "genre" => i.genre.clone(),
+                    "year" => i.year.map(|y| y.to_string()),
+                    "track" => i.track.map(|t| t.to_string()),
+                    _ => i.comment.clone(),
+                }
+                .unwrap_or_default()
+            };
+            for (n, (k, _)) in FIELDS.iter().enumerate() {
+                let first = files.first().map(|f| get(f, k)).unwrap_or_default();
+                let same = files.iter().all(|f| get(f, k) == first);
+                ed.original[n] = if same { Some(first.clone()) } else { None };
+                ed.values[n] = if same { first } else { String::new() };
+            }
+            if files.len() == 1 {
+                ed.file_name = crate::library::file_stem(&files[0].file_name).to_string();
+            }
+            ed.files = Some(files);
+        }
+    });
+}
+
+pub fn open_info(app: &mut App, id: i64) {
+    app.dialogs.push(Dialog::Info { id, details: None });
+    app.run(move |core| api::track_details(core, id), move |app, d| {
+        for dlg in &mut app.dialogs.stack {
+            if let Dialog::Info { id: did, details } = dlg {
+                if *did == id {
+                    *details = Some(Box::new(d));
+                    return;
+                }
+            }
+        }
+    });
+}
+
+pub fn open_folder_picker(app: &mut App, ids: Vec<i64>, copy: bool) {
+    app.dialogs.push(Dialog::Folders { ids, copy, options: None, filter: String::new() });
+    load_folder_options(app);
+}
+
+fn load_folder_options(app: &mut App) {
+    app.run(|core| api::folder_options(core), |app, opts| {
+        for d in &mut app.dialogs.stack {
+            match d {
+                Dialog::Folders { options, .. } | Dialog::Download { options, .. } => *options = Some(opts.clone()),
+                _ => {}
+            }
+        }
+    });
+}
+
+pub fn open_download(app: &mut App, item: OnlineItem) {
+    if !app.has_ytdlp {
+        app.toasts.error("Downloading needs yt-dlp — see Settings → Tools.");
+        return;
+    }
+    let folder = app.settings.download_folder.clone().or_else(|| app.settings.library_folders.first().cloned()).unwrap_or_default();
+    let (artist, title) = (item.artist.clone(), item.title.clone());
+    app.dialogs.push(Dialog::Download {
+        item,
+        name: String::new(),
+        folder,
+        format: app.settings.download_format.clone(),
+        embed: app.settings.embed_cover,
+        options: None,
+    });
+    load_folder_options(app);
+    app.run(move |core| api::default_download_name(core, artist, title), |app, n| {
+        for d in &mut app.dialogs.stack {
+            if let Dialog::Download { name, .. } = d {
+                if name.is_empty() {
+                    *name = n.clone();
+                }
+            }
+        }
+    });
+}
+
+fn buttons(ui: &mut Ui, confirm: &str, danger: bool, enabled: bool, accent: Color32) -> (bool, bool) {
+    let mut ok = false;
+    let mut cancel = false;
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let fill = if danger { theme::BAD.gamma_multiply(0.85) } else { accent };
+            if ui.add_enabled(enabled, egui::Button::new(RichText::new(confirm).color(Color32::WHITE).strong()).fill(fill)).clicked() {
+                ok = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    (ok, cancel)
+}
+
+fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) -> egui::Response {
+    ui.label(RichText::new(label).size(12.0).color(theme::TEXT_2));
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(width))
+}
+
+/// Draws the top dialog; returns true if it should close.
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    let Some(mut dlg) = app.dialogs.stack.pop() else { return };
+    let depth = app.dialogs.stack.len();
+    let accent = theme::accent(&app.settings.accent).main;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique(("dialog", app.dialogs.stack.len()))).show(ctx, |ui| {
+        match &mut dlg {
+            Dialog::Confirm { title, message, confirm, danger, action } => {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(title.as_str()).size(17.0).strong());
+                ui.add_space(4.0);
+                ui.label(message.as_str());
+                let (ok, cancel) = buttons(ui, confirm, *danger, true, accent);
+                if ok || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    app.actions.push(action.clone());
+                    close = true;
+                }
+                close |= cancel;
+            }
+            Dialog::Prompt { title, label, value, suffix, hint, confirm, kind, focused } => {
+                ui.set_width(440.0);
+                ui.label(RichText::new(title.as_str()).size(17.0).strong());
+                ui.add_space(6.0);
+                ui.label(RichText::new(label.as_str()).size(12.0).color(theme::TEXT_2));
+                let resp = ui
+                    .horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(if suffix.is_empty() { 420.0 } else { 370.0 }));
+                        if !suffix.is_empty() {
+                            ui.label(RichText::new(suffix.as_str()).color(theme::TEXT_3));
+                        }
+                        r
+                    })
+                    .inner;
+                if !*focused {
+                    *focused = true;
+                    resp.request_focus();
+                }
+                if !hint.is_empty() {
+                    ui.label(RichText::new(hint.as_str()).size(11.5).color(theme::TEXT_3));
+                }
+                let v = value.trim().to_string();
+                let (ok, cancel) = buttons(ui, confirm, false, !v.is_empty(), accent);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ok || enter) && !v.is_empty() {
+                    match kind {
+                        PromptKind::RenameTrack(id) => {
+                            let id = *id;
+                            app.run(move |core| api::rename_track(core, id, v), |app, _| app.toasts.success("Renamed"));
+                        }
+                        PromptKind::RenamePlaylist(id) => {
+                            let id = *id;
+                            app.run(move |core| api::rename_playlist(core, id, v), |_, _| {});
+                        }
+                        PromptKind::NewPlaylist(paths) => actions::create_playlist(app, paths.clone(), Some(v)),
+                    }
+                    close = true;
+                }
+                close |= cancel;
+            }
+            Dialog::Convert { ids, quality, delete_original } => {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Convert to MP3").size(17.0).strong());
+                ui.label(RichText::new(plural(ids.len(), "song")).color(theme::TEXT_3));
+                ui.add_space(6.0);
+                ui.label(RichText::new("MP3 quality").size(12.0).color(theme::TEXT_2));
+                egui::ComboBox::from_id_salt("conv-q").selected_text(quality_label(quality)).width(300.0).show_ui(ui, |ui| {
+                    for q in ["v0", "320", "256", "192", "128"] {
+                        ui.selectable_value(quality, q.to_string(), quality_label(q));
+                    }
+                });
+                ui.checkbox(delete_original, format!("Move the originals to the {} afterwards", actions::trash_name()));
+                ui.label(RichText::new("Recommended, so the same song doesn't show up twice.").size(11.5).color(theme::TEXT_3));
+                if !app.has_ffmpeg {
+                    ui.colored_label(theme::WARN, "Converting needs ffmpeg — see Settings → Tools.");
+                }
+                let (ok, cancel) = buttons(ui, "Convert", false, app.has_ffmpeg, accent);
+                if ok {
+                    let (ids, q, del) = (ids.clone(), quality.clone(), *delete_original);
+                    app.run(move |core| api::convert_tracks(core, ids, Some(q), del), |app, _| {
+                        app.toasts.info("Converting in the background…");
+                    });
+                    close = true;
+                }
+                close |= cancel;
+            }
+            Dialog::Tags(ed) => close = tag_editor(app, ui, ed, accent),
+            Dialog::Info { id, details } => close = info(app, ui, *id, details.as_deref(), accent),
+            Dialog::Merge { from, filter } => {
+                ui.set_width(420.0);
+                let name = app.lib.band(from).map(|b| b.name.clone()).unwrap_or_default();
+                ui.label(RichText::new(format!("Merge “{name}” into…")).size(17.0).strong());
+                ui.label(RichText::new("Its songs show up under the band you pick. Files are not renamed; undo it in Settings.").size(12.0).color(theme::TEXT_3));
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Search bands…").desired_width(400.0));
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let q = norm(filter.trim());
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    let lib = app.lib.clone();
+                    for b in lib.bands.iter().filter(|b| !b.unknown && b.key != *from && (q.is_empty() || norm(&b.name).contains(&q))).take(200) {
+                        if ui.selectable_label(false, format!("{}  ·  {}", b.name, plural(b.tracks.len(), "song"))).clicked() {
+                            app.actions.push(Action::MergeInto { from: from.clone(), into: b.key.clone() });
+                            close = true;
+                        }
+                    }
+                });
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            }
+            Dialog::Folders { ids, copy, options, filter } => {
+                ui.set_width(460.0);
+                let verb = if *copy { "Copy" } else { "Move" };
+                ui.label(RichText::new(format!("{verb} {} to…", plural(ids.len(), "song"))).size(17.0).strong());
+                ui.add(egui::TextEdit::singleline(filter).hint_text("Filter folders…").desired_width(440.0));
+                let q = norm(filter.trim());
+                match options {
+                    None => {
+                        ui.spinner();
+                    }
+                    Some(opts) => {
+                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                            let mut any = false;
+                            for o in opts.iter().filter(|o| q.is_empty() || norm(&o.label).contains(&q) || norm(&o.path).contains(&q)) {
+                                any = true;
+                                let tag = if o.kind == "playlist" { "  PLAYLIST" } else { "" };
+                                let text = format!("📁 {}  ·  {}{tag}", o.label, plural(o.songs, "song"));
+                                if ui.selectable_label(false, text).on_hover_text(&o.path).clicked() {
+                                    app.actions.push(Action::Move { ids: ids.clone(), dest: Some(o.path.clone()), copy: *copy });
+                                    close = true;
+                                }
+                            }
+                            if !any {
+                                ui.label(RichText::new("No matching folders").color(theme::TEXT_3));
+                            }
+                        });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Browse…").clicked() {
+                        let (ids, copy) = (ids.clone(), *copy);
+                        app.spawn(|| api::pick_folder(Some("Choose a folder".into()), None), move |app, p| {
+                            if let Some(p) = p {
+                                app.actions.push(Action::Move { ids, dest: Some(p), copy });
+                            }
+                        });
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::Download { item, name, folder, format, embed, options } => {
+                ui.set_width(480.0);
+                ui.label(RichText::new("Download song").size(17.0).strong());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                    widgets::image_or_placeholder(ui, &mut app.images, item.thumbnail.clone().map(ImgKey::Web), r, &item.title, 4);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&item.title).strong());
+                        ui.label(RichText::new(&item.artist).color(theme::TEXT_3));
+                    });
+                });
+                ui.add_space(6.0);
+                field(ui, "File name", name, "", 460.0);
+                ui.label(RichText::new("Pre-filled in your “BAND NAME song name” style.").size(11.5).color(theme::TEXT_3));
+                let existing = app.lib.tracks().iter().find(|t| norm(&t.title) == norm(&item.title) && norm(&t.band) == norm(&item.artist)).map(|t| t.file_name.clone());
+                if let Some(f) = existing {
+                    ui.colored_label(theme::WARN, format!("You may already have this: {f}"));
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Save to folder").size(12.0).color(theme::TEXT_2));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("dl-folder").selected_text(actions::folder_name(folder)).width(360.0).show_ui(ui, |ui| match options {
+                        None => {
+                            ui.spinner();
+                        }
+                        Some(opts) => {
+                            for o in opts {
+                                ui.selectable_value(folder, o.path.clone(), &o.label).on_hover_text(&o.path);
+                            }
+                        }
+                    });
+                    if ui.button("Browse…").clicked() {
+                        if let Some(p) = api::pick_folder(Some("Save to folder".into()), Some(folder.clone())) {
+                            *folder = p;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(format, "mp3".to_string(), "MP3");
+                    ui.selectable_value(format, "original".to_string(), "Original quality (no re-encode)");
+                });
+                ui.checkbox(embed, "Embed cover art");
+                if folder.is_empty() {
+                    ui.colored_label(theme::WARN, "Add a music folder first (Settings → Music folders).");
+                }
+                let needs_ffmpeg = format == "mp3" && !app.has_ffmpeg;
+                if needs_ffmpeg {
+                    ui.colored_label(theme::WARN, "MP3 needs ffmpeg — pick “Original” or install ffmpeg.");
+                }
+                let (ok, cancel) = buttons(ui, "Download", false, !folder.is_empty() && !name.trim().is_empty() && !needs_ffmpeg, accent);
+                if ok {
+                    let req = serde_json::json!({
+                        "videoId": item.video_id, "fileName": name.trim(), "folder": folder, "format": format,
+                        "title": item.title, "artist": item.artist, "album": item.album,
+                        "coverUrl": item.thumbnail_large.clone().or(item.thumbnail.clone()), "embedCover": *embed,
+                    });
+                    match serde_json::from_value(req) {
+                        Ok(req) => app.run(move |core| api::yt_download(core, req), |app, _| {
+                            app.toasts.info("Downloading in the background…");
+                        }),
+                        Err(e) => app.toasts.error(e.to_string()),
+                    }
+                    close = true;
+                }
+                close |= cancel;
+            }
+            Dialog::Covers { artist, title, query, results, target, busy } => {
+                ui.set_width(560.0);
+                ui.label(RichText::new("Find a picture").size(17.0).strong());
+                ui.label(RichText::new("Search for any band, album or artwork.").size(12.0).color(theme::TEXT_3));
+                let r = ui.add(egui::TextEdit::singleline(query).desired_width(540.0));
+                let search = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || results.is_none() && !*busy;
+                if search {
+                    *busy = true;
+                    *results = Some(Vec::new());
+                    let (a, t) = if query.trim() == format!("{artist} {title}").trim() { (artist.clone(), title.clone()) } else { (query.clone(), String::new()) };
+                    app.run(move |_| api::cover_suggestions(a, t), |app, list| {
+                        if let Some(Dialog::Covers { results, busy, .. }) = app.dialogs.stack.last_mut() {
+                            *results = Some(list);
+                            *busy = false;
+                        }
+                    });
+                }
+                if *busy {
+                    ui.spinner();
+                }
+                let list = results.clone().unwrap_or_default();
+                if !*busy && list.is_empty() {
+                    ui.label(RichText::new("No pictures found.").color(theme::TEXT_3));
+                }
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &list {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(120.0), egui::Sense::click());
+                            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(c.thumb.clone())), rect, &c.label, 4);
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(rect, 4, (2.0, accent), egui::StrokeKind::Inside);
+                            }
+                            if resp.on_hover_text(format!("{} · {}", c.label, c.source)).clicked() {
+                                let url = c.url.clone();
+                                match target {
+                                    CoverTarget::Playlist(id) => {
+                                        let id = *id;
+                                        app.run(move |core| api::fetch_cover(core, url).and_then(|p| api::set_playlist_image(core, id, Some(p))), |_, _| {});
+                                    }
+                                    CoverTarget::Tags => {
+                                        app.run(move |core| api::fetch_cover(core, url), |app, path| {
+                                            for d in &mut app.dialogs.stack {
+                                                if let Dialog::Tags(ed) = d {
+                                                    ed.cover = path.clone();
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                close = true;
+                            }
+                        }
+                    });
+                });
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            }
+        }
+    });
+    if modal.should_close() && !matches!(dlg, Dialog::Tags(ref e) if e.saving) {
+        close = true;
+    }
+    if !close {
+        // Dialogs opened from this one (e.g. the cover picker) stay on top of it.
+        let at = depth.min(app.dialogs.stack.len());
+        app.dialogs.stack.insert(at, dlg);
+    }
+}
+
+fn quality_label(q: &str) -> &'static str {
+    match q {
+        "320" => "320 kbps",
+        "256" => "256 kbps",
+        "192" => "192 kbps",
+        "128" => "128 kbps",
+        _ => "Best (VBR ~245 kbps) — recommended",
+    }
+}
+
+fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -> bool {
+    let mut close = false;
+    ui.set_width(560.0);
+    let n = ed.ids.len();
+    ui.label(RichText::new(if n == 1 { "Edit tags".to_string() } else { format!("Edit tags of {n} songs") }).size(17.0).strong());
+    let Some(files) = &ed.files else {
+        ui.spinner();
+        if ui.button("Cancel").clicked() {
+            close = true;
+        }
+        return close;
+    };
+    let writable = files.iter().all(|f| f.writable);
+    let cover_ok = files.iter().all(|f| f.cover_writable);
+    ui.label(RichText::new("Only the fields you change are written. Everything else stays as it is.").size(11.5).color(theme::TEXT_3));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        // Cover
+        ui.vertical(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(120.0), egui::Sense::click());
+            let key = match ed.cover.as_str() {
+                "keep" => files.first().filter(|f| f.info.has_cover).map(|f| ImgKey::Cover(f.id)),
+                "remove" => None,
+                path => Some(ImgKey::File(path.to_string())),
+            };
+            widgets::image_or_placeholder(ui, &mut app.images, key, rect, "cover", 6);
+            let status = match ed.cover.as_str() {
+                "keep" => "",
+                "remove" => "Cover will be removed",
+                _ => "New cover will be saved",
+            };
+            if !status.is_empty() {
+                ui.label(RichText::new(status).size(11.0).color(theme::WARN));
+            }
+            if !cover_ok {
+                ui.label(RichText::new("Cover art can be changed after converting to MP3.").size(11.0).color(theme::TEXT_3));
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Change…").on_hover_text("Choose cover art").clicked() {
+                        if let Some(p) = api::pick_file(Some("Choose cover art".into()), true) {
+                            ed.cover = p;
+                        }
+                    }
+                    if ui.small_button("Find online").on_hover_text("Suggest pictures for this song or artist").clicked() {
+                        let artist = ed.values[1].clone();
+                        let title = if n == 1 { ed.values[0].clone() } else { String::new() };
+                        app.dialogs.stack.push(Dialog::cover_picker(artist, title, CoverTarget::Tags));
+                    }
+                });
+                if ui.small_button("Remove cover").clicked() {
+                    ed.cover = "remove".into();
+                }
+            }
+            let _ = resp;
+        });
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            egui::Grid::new("tag-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (i, (_, label)) in FIELDS.iter().enumerate() {
+                    ui.label(RichText::new(*label).size(12.0).color(theme::TEXT_2));
+                    let hint = if ed.original[i].is_none() { "Different in each file — leave empty to keep" } else { "" };
+                    ui.add_enabled(writable, egui::TextEdit::singleline(&mut ed.values[i]).hint_text(hint).desired_width(300.0));
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    ui.add_space(6.0);
+    if n == 1 {
+        let f = &files[0];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("File name").size(12.0).color(theme::TEXT_2));
+            ui.add(egui::TextEdit::singleline(&mut ed.file_name).desired_width(340.0));
+            ui.label(RichText::new(format!(".{}", f.ext)).color(theme::TEXT_3));
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Fill from file name").on_hover_text("Use the band and song name from the file name").clicked() {
+                if let Some(b) = &f.name_band {
+                    ed.values[1] = b.clone();
+                }
+                ed.values[0] = f.name_title.clone();
+            }
+            if ui.small_button("Name file from tags").on_hover_text("Build the file name from artist + title").clicked() {
+                let (a, t) = (ed.values[1].trim(), ed.values[0].trim());
+                ed.file_name = match app.settings.name_style.as_str() {
+                    "band_dash_title" if !a.is_empty() => format!("{a} - {t}"),
+                    "title" => t.to_string(),
+                    _ if !a.is_empty() => format!("{} {t}", a.to_uppercase()),
+                    _ => t.to_string(),
+                };
+            }
+        });
+    } else {
+        ui.checkbox(&mut ed.fill_from_names, "Set artist & title from each file name");
+        ui.checkbox(&mut ed.rename_from_tags, "Rename files to match their tags");
+    }
+    if !writable {
+        ui.colored_label(theme::WARN, "Some of these files can't be edited (their format needs ffmpeg).");
+    }
+    let (ok, cancel) = buttons(ui, if ed.saving { "Saving…" } else { "Save" }, false, !ed.saving, accent);
+    if ok {
+        let mut edit = TagEdit::default();
+        for (i, (k, _)) in FIELDS.iter().enumerate() {
+            let v = ed.values[i].trim().to_string();
+            let changed = match &ed.original[i] {
+                Some(orig) => v != *orig,
+                None => !v.is_empty(),
+            };
+            if !changed {
+                continue;
+            }
+            let slot = match *k {
+                "title" => &mut edit.title,
+                "artist" => &mut edit.artist,
+                "album" => &mut edit.album,
+                "albumArtist" => &mut edit.album_artist,
+                "genre" => &mut edit.genre,
+                "year" => &mut edit.year,
+                "track" => &mut edit.track,
+                _ => &mut edit.comment,
+            };
+            *slot = Some(v);
+        }
+        let new_name = if n == 1 {
+            let stem = crate::library::file_stem(&files[0].file_name);
+            Some(ed.file_name.trim().to_string()).filter(|s| !s.is_empty() && s != stem)
+        } else {
+            None
+        };
+        let req = TagWriteRequest {
+            ids: ed.ids.clone(),
+            edit,
+            cover: Some(ed.cover.clone()),
+            fill_from_names: ed.fill_from_names,
+            rename_from_tags: ed.rename_from_tags,
+            new_file_name: new_name,
+        };
+        ed.saving = true;
+        let ids = ed.ids.clone();
+        app.run(move |core| api::write_tags(core, req), move |app, r| {
+            for id in &ids {
+                app.images.invalidate_track(*id);
+            }
+            app.dialogs.stack.retain(|d| !matches!(d, Dialog::Tags(_)));
+            if r.errors.is_empty() {
+                app.toasts.success("Tags saved");
+            } else {
+                app.toasts.error(format!("{} failed — {}", r.errors.len(), r.errors[0]));
+            }
+        });
+    }
+    if cancel {
+        close = true;
+    }
+    close
+}
+
+fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: Color32) -> bool {
+    let mut close = false;
+    ui.set_width(560.0);
+    let Some(d) = d else {
+        ui.label(RichText::new("Song info").size(17.0).strong());
+        ui.spinner();
+        return ui.button("Close").clicked();
+    };
+    let t = &d.track;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(110.0), egui::Sense::hover());
+        let key = t.has_cover.then_some(ImgKey::Cover(id));
+        widgets::image_or_placeholder(ui, &mut app.images, key, r, &t.title, 6);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(&t.title).size(18.0).strong());
+            ui.label(RichText::new(if t.band.is_empty() { "Unknown band" } else { &t.band }).color(theme::TEXT_2));
+            if let Some(a) = &t.album {
+                ui.label(RichText::new(a).color(theme::TEXT_3));
+            }
+            widgets::stars(ui, t.stats.rating, 14.0, false);
+            ui.label(RichText::new(format!("Rating {:.1}{}", t.stats.rating, if t.stats.manual_rating.is_some() { " (set by you, tuned by listening)" } else { " (learned)" })).size(11.5).color(theme::TEXT_3));
+        });
+    });
+    ui.add_space(8.0);
+    egui::Grid::new("info-grid").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
+        let s = &t.stats;
+        let kv = |ui: &mut Ui, k: &str, v: String| {
+            ui.label(RichText::new(k).color(theme::TEXT_3).size(12.0));
+            ui.label(v);
+        };
+        kv(ui, "Listened", s.listens.to_string());
+        kv(ui, "Skipped", s.skips.to_string());
+        ui.end_row();
+        kv(ui, "Time listened", widgets::fmt_long(s.listen_time));
+        kv(ui, "Usually heard", format!("{:.0}%", s.avg_fraction * 100.0));
+        ui.end_row();
+        kv(ui, "First played", s.first_played.map(widgets::fmt_date).unwrap_or("–".into()));
+        kv(ui, "Last played", s.last_played.map(fmt_ago).unwrap_or("–".into()));
+        ui.end_row();
+        kv(ui, "Length", fmt_time(t.duration));
+        kv(ui, "Format", format!("{}{}", t.ext.to_uppercase(), d.info.bitrate.map(|b| format!(" · {b} kbps")).unwrap_or_default()));
+        ui.end_row();
+        kv(ui, "Artist tag", d.info.artist.clone().unwrap_or("–".into()));
+        kv(ui, "Genre / year", format!("{} {}", d.info.genre.clone().unwrap_or_default(), d.info.year.map(|y| y.to_string()).unwrap_or_default()));
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new(&t.path).size(11.0).color(theme::TEXT_3));
+    ui.add_space(8.0);
+    ui.label(RichText::new("Recent plays").strong());
+    if d.plays.is_empty() {
+        ui.label(RichText::new("No plays yet. Listen to at least 80% of the song and it counts as a play.").color(theme::TEXT_3));
+    }
+    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+        for p in &d.plays {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(fmt_ago(p.started_at)).size(12.0).color(theme::TEXT_2));
+                let (label, color) = if p.fraction >= 0.8 { ("Listened", theme::GOOD) } else if p.outcome == "skip" { ("Skipped", theme::BAD) } else { ("Partial", theme::TEXT_3) };
+                let (r, _) = ui.allocate_exact_size(Vec2::new(120.0, 6.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 3, theme::SURFACE_3);
+                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width() * p.fraction as f32, r.height())), 3, color);
+                ui.label(RichText::new(format!("{label} · {:.0}%", p.fraction * 100.0)).size(12.0).color(color));
+            });
+        }
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("Close").color(Color32::WHITE)).fill(accent)).clicked() {
+                close = true;
+            }
+            if ui.button("✎ Edit tags").clicked() {
+                app.actions.push(Action::EditTags(vec![id]));
+                close = true;
+            }
+            if ui.button("📂 Show in folder").clicked() {
+                app.actions.push(Action::Reveal(t.path.clone()));
+            }
+        });
+    });
+    close
+}

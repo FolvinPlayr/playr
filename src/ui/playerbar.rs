@@ -1,0 +1,284 @@
+//! The player bar: now playing, transport buttons, waveform seek bar, volume.
+
+use super::actions::{self, Action};
+use super::images::ImgKey;
+use super::theme;
+use super::widgets::{self, fmt_time, icon_button};
+use super::{App, Route};
+use crate::api;
+use crate::player::{Item, Repeat, Status, MAX_VOLUME};
+use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
+
+#[derive(Default)]
+pub struct Bar {
+    /// Loudness outline of the current song: (track id, bars) — None while loading / unavailable.
+    wave: Option<(i64, Option<Vec<u8>>)>,
+    /// Being dragged: the fraction under the pointer.
+    drag: Option<f32>,
+    volume_text: Option<String>,
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    egui::Panel::bottom("player")
+        .exact_size(70.0)
+        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::symmetric(12, 8)))
+        .show(ui, |ui| {
+            let full = ui.available_rect_before_wrap();
+            let left_w = (full.width() * 0.27).clamp(200.0, 360.0);
+            let right_w = 250.0;
+            let left = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
+            let right = Rect::from_min_max(Pos2::new(full.right() - right_w, full.top()), full.max);
+            let center = Rect::from_min_max(Pos2::new(left.right() + 12.0, full.top()), Pos2::new(right.left() - 12.0, full.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| now_playing(app, ui));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(center), |ui| transport(app, ui));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                right_side(app, ui)
+            });
+            ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 8.0), full.right_top() + Vec2::new(12.0, -8.0)], (1.0, theme::BORDER));
+        });
+}
+
+fn now_playing(app: &mut App, ui: &mut Ui) {
+    let radius = theme::radius(&app.settings.shape);
+    let Some(item) = app.player.current().map(|q| q.item.clone()) else {
+        ui.horizontal_centered(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Nothing playing").color(theme::TEXT_2));
+                ui.label(RichText::new("Pick a band and press shuffle").color(theme::TEXT_3).size(12.0));
+            });
+        });
+        return;
+    };
+    let (title, band) = actions::item_title(&app.lib, &item);
+    ui.horizontal_centered(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+        let (key, seed) = match &item {
+            Item::Local { id } => (app.lib.track(*id).filter(|t| t.has_cover).map(|_| ImgKey::Thumb(*id)), title.clone()),
+            Item::Online(o) => (o.thumbnail.clone().map(ImgKey::Web), o.title.clone()),
+        };
+        widgets::image_or_placeholder(ui, &mut app.images, key, rect, &seed, radius.min(5));
+        if resp.on_hover_text("Show the playing song").clicked() {
+            show_playing(app);
+        }
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            let w = ui.available_width();
+            let (r, title_resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
+            widgets::clipped_text(ui, r, &title, FontId::proportional(14.0), theme::TEXT);
+            if title_resp.clicked() {
+                show_playing(app);
+            }
+            ui.horizontal(|ui| {
+                if !band.is_empty() {
+                    let resp = ui.add(egui::Label::new(RichText::new(&band).color(theme::TEXT_2).size(12.5)).sense(Sense::click()).truncate());
+                    let key = crate::naming::band_key(&band);
+                    if matches!(item, Item::Local { .. }) && app.lib.band(&key).is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        app.actions.push(Action::Go(Route::Band(key)));
+                    }
+                }
+                match &item {
+                    Item::Local { id } => {
+                        if let Some(t) = app.lib.track(*id) {
+                            let rating = t.stats.rating;
+                            if let Some(v) = widgets::stars(ui, rating, 11.0, true) {
+                                app.actions.push(Action::Rate { ids: vec![*id], rating: Some(v as f64) });
+                            }
+                        }
+                    }
+                    Item::Online(_) => {
+                        widgets::pill(ui, "YouTube Music", theme::BAD).on_hover_text("Streaming from YouTube Music");
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Opens the playing song's band (or list) and scrolls to it.
+fn show_playing(app: &mut App) {
+    let Some(id) = app.player.current_track_id() else { return };
+    let Some(t) = app.lib.track(id) else { return };
+    let route = match &app.route {
+        Route::Songs | Route::Playlist(_) => app.route.clone(),
+        _ => Route::Band(t.band_key.clone()),
+    };
+    app.go(route.clone());
+    app.songs.open(&route);
+    app.songs.pending_reveal = Some(id);
+}
+
+fn transport(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let p = &app.player;
+    let (status, shuffle, repeat) = (p.status, p.shuffle, p.repeat);
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let buttons_w = 5.0 * 34.0 + 10.0;
+            ui.add_space(((ui.available_width() - buttons_w) / 2.0).max(0.0));
+            let on = |b: bool| if b { Some(accent.text) } else { None };
+            let tip = if shuffle { "Shuffle is on" } else { "Shuffle is off" };
+            if icon_button(ui, "🔀", tip, 15.0, on(shuffle)).clicked() {
+                app.player.toggle_shuffle();
+            }
+            if icon_button(ui, "⏮", "Previous", 16.0, None).clicked() {
+                app.player.prev();
+            }
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+            ui.painter().circle_filled(rect.center(), 16.0, if resp.hovered() { Color32::WHITE } else { theme::TEXT });
+            let busy = app.player.buffering();
+            if busy {
+                // A slow ring instead of a busy spinner: redrawn only at the loading repaint rate.
+                let t = ui.input(|i| i.time) as f32;
+                let a = t * 4.0;
+                let pts: Vec<Pos2> = (0..12).map(|k| {
+                    let ang = a + k as f32 * 0.35;
+                    rect.center() + Vec2::new(ang.cos(), ang.sin()) * 8.0
+                }).collect();
+                ui.painter().add(egui::Shape::line(pts, (2.0, theme::BG)));
+            } else {
+                let icon = if status == Status::Playing { "⏸" } else { "▶" };
+                ui.painter().text(rect.center() + Vec2::new(if status == Status::Playing { 0.0 } else { 1.0 }, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), theme::BG);
+            }
+            if resp.on_hover_text("Play / pause (Space)").clicked() {
+                app.player.toggle();
+            }
+            if icon_button(ui, "⏭", "Next", 16.0, None).clicked() {
+                app.player.next();
+            }
+            let (icon, tip) = match repeat {
+                Repeat::Off => ("🔁", "Repeat is off"),
+                Repeat::All => ("🔁", "Repeating the queue"),
+                Repeat::One => ("🔂", "Repeating this song"),
+            };
+            if icon_button(ui, icon, tip, 15.0, on(repeat != Repeat::Off)).clicked() {
+                app.player.cycle_repeat();
+            }
+        });
+        seek_bar(app, ui);
+    });
+}
+
+fn seek_bar(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let pos = app.player.position();
+    let dur = app.player.duration().unwrap_or(0.0);
+    // Fetch the waveform of a newly playing local song.
+    let cur = app.player.current_track_id();
+    if let Some(id) = cur {
+        if app.bar.wave.as_ref().map(|w| w.0) != Some(id) {
+            app.bar.wave = Some((id, None));
+            if app.has_ffmpeg {
+                app.spawn_core(move |core| api::waveform(core, id).ok(), move |app, bars| {
+                    if let Some((wid, slot)) = &mut app.bar.wave {
+                        if *wid == id {
+                            *slot = bars;
+                        }
+                    }
+                });
+            }
+        }
+    } else {
+        app.bar.wave = None;
+    }
+    ui.horizontal(|ui| {
+        let shown = app.bar.drag.map(|f| f as f64 * dur).unwrap_or(pos);
+        ui.label(RichText::new(fmt_time(shown)).size(11.5).color(theme::TEXT_3).monospace());
+        let w = (ui.available_width() - 48.0).max(60.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
+        let progress = if dur > 0.0 { (shown / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let hover = resp.hover_pos().map(|p| ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+        let painter = ui.painter_at(rect);
+        let bars = app.bar.wave.as_ref().and_then(|w| w.1.as_ref());
+        let n = ((rect.width() + 1.0) / 3.0).floor().max(1.0) as usize;
+        for i in 0..n {
+            let f0 = i as f32 / n as f32;
+            let f1 = (i + 1) as f32 / n as f32;
+            let level = match bars {
+                Some(b) if !b.is_empty() => {
+                    let a = (f0 * b.len() as f32) as usize;
+                    let e = ((f1 * b.len() as f32) as usize).max(a + 1).min(b.len());
+                    b[a..e].iter().copied().max().unwrap_or(0) as f32 / 255.0
+                }
+                _ => 0.32,
+            }
+            .max(0.07);
+            let h = (level * (rect.height() - 2.0)).max(2.0);
+            let x = rect.left() + i as f32 * 3.0;
+            let r = Rect::from_min_size(Pos2::new(x, rect.center().y - h / 2.0), Vec2::new(2.0, h));
+            let mid = (f0 + f1) / 2.0;
+            let color = if mid <= progress {
+                accent.main
+            } else if hover.is_some_and(|h| mid <= h) {
+                accent.main.gamma_multiply(0.5)
+            } else if bars.is_some() {
+                Color32::from_rgba_unmultiplied(222, 226, 234, 170)
+            } else {
+                Color32::from_rgba_unmultiplied(222, 226, 234, 50)
+            };
+            painter.rect_filled(r, 0, color);
+        }
+        if dur > 0.0 {
+            if let Some(h) = hover {
+                resp.clone().on_hover_text_at_pointer(fmt_time(h as f64 * dur));
+            }
+            if resp.dragged() || resp.drag_started() {
+                app.bar.drag = hover.or(resp.interact_pointer_pos().map(|p| ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0)));
+            }
+            if resp.drag_stopped() {
+                if let Some(f) = app.bar.drag.take() {
+                    app.player.seek(f as f64 * dur);
+                }
+            } else if resp.clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let f = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    app.player.seek(f as f64 * dur);
+                }
+            }
+        }
+        ui.label(RichText::new(if dur > 0.0 { fmt_time(dur) } else { "–:––".into() }).size(11.5).color(theme::TEXT_3).monospace());
+    });
+}
+
+fn right_side(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    // Volume (typed % box, slider, mute button) — laid out right to left.
+    let vol = app.player.volume;
+    let muted = app.player.muted;
+    let text = app.bar.volume_text.get_or_insert_with(|| format!("{}%", (vol * 100.0).round()));
+    let resp = ui.add(egui::TextEdit::singleline(text).desired_width(40.0).font(FontId::proportional(11.5)).align(egui::Align2::RIGHT_CENTER));
+    let resp = resp.on_hover_text("Volume in percent — type a value from 0% to 300%");
+    if resp.lost_focus() {
+        if let Ok(v) = text.trim().trim_end_matches('%').trim().parse::<f32>() {
+            app.player.set_volume(v / 100.0);
+        }
+        app.bar.volume_text = None;
+    } else if !resp.has_focus() {
+        app.bar.volume_text = None;
+    }
+    let mut v = if muted { 0.0 } else { vol };
+    let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
+    let r = ui.add_sized([96.0, 18.0], slider);
+    if r.changed() {
+        app.player.set_volume(v);
+    }
+    let icon = if muted || vol == 0.0 { "🔇" } else if vol < 0.5 { "🔉" } else { "🔊" };
+    if icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::WARN) } else { None }).clicked() {
+        app.player.toggle_mute();
+    }
+    ui.add_space(8.0);
+    let q_on = app.prefs.queue_open;
+    if icon_button(ui, "☰", "Queue (Ctrl+Q)", 15.0, if q_on { Some(accent.text) } else { None }).clicked() {
+        app.prefs.queue_open = !q_on;
+        app.save_prefs();
+    }
+    let v_on = app.prefs.viz_open;
+    if icon_button(ui, "📶", "Visualizer (V)", 14.0, if v_on { Some(accent.text) } else { None }).clicked() {
+        app.prefs.viz_open = !v_on;
+        app.save_prefs();
+    }
+    if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
+        if icon_button(ui, "⬇", "Save this song to a folder", 15.0, None).clicked() {
+            app.actions.push(Action::Download(o));
+        }
+    }
+}
