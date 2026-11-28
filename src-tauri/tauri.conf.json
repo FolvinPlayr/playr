@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Playr",
+  "version": "1.0.0",
+  "identifier": "com.folvinboi.playr",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob: media: http://media.localhost https:; media-src 'self' blob: media: http://media.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost media: http://media.localhost; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Music",
+    "shortDescription": "A band-aware music player",
+    "longDescription": "Playr groups songs named like 'BAND NAME song name' by band, turns folders into live playlists, learns ratings from how you listen, and streams/downloads from YouTube Music via yt-dlp.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad", "gstreamer1.0-libav", "ffmpeg"]
+      },
+      "rpm": {
+        "depends": ["gstreamer1-plugins-good", "ffmpeg"]
+      }
+    }
+  }
+}
