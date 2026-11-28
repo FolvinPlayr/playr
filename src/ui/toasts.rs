@@ -68,7 +68,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut dismiss = None;
     egui::Area::new(egui::Id::unique("toasts"))
         .order(egui::Order::Tooltip)
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -84.0))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(if app.prefs.mini { -8.0 } else { -16.0 }, if app.prefs.mini { -8.0 } else { -84.0 }))
         .interactable(true)
         .show(ctx, |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {

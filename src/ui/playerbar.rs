@@ -57,10 +57,7 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
     let (title, band) = actions::item_title(&app.lib, &item);
     ui.horizontal_centered(|ui| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
-        let (key, seed) = match &item {
-            Item::Local { id } => (app.lib.track(*id).filter(|t| t.has_cover).map(|_| ImgKey::Thumb(*id)), title.clone()),
-            Item::Online(o) => (o.thumbnail.clone().map(ImgKey::Web), o.title.clone()),
-        };
+        let (key, seed) = current_art(app).unwrap_or_default();
         widgets::image_or_placeholder(ui, &mut app.images, key, rect, &seed, radius.min(5));
         if resp.on_hover_text("Show the playing song").clicked() {
             show_playing(app);
@@ -99,6 +96,18 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Artwork of the playing song: (image, placeholder seed).
+pub fn current_art(app: &App) -> Option<(Option<ImgKey>, String)> {
+    let item = &app.player.current()?.item;
+    Some(match item {
+        Item::Local { id } => (
+            app.lib.track(*id).filter(|t| t.has_cover).map(|_| ImgKey::Thumb(*id)),
+            actions::item_title(&app.lib, item).0,
+        ),
+        Item::Online(o) => (o.thumbnail.clone().map(ImgKey::Web), o.title.clone()),
+    })
+}
+
 /// Opens the playing song's band (or list) and scrolls to it.
 fn show_playing(app: &mut App) {
     let Some(id) = app.player.current_track_id() else { return };
@@ -115,7 +124,7 @@ fn show_playing(app: &mut App) {
 fn transport(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
     let p = &app.player;
-    let (status, shuffle, repeat) = (p.status, p.shuffle, p.repeat);
+    let (shuffle, repeat) = (p.shuffle, p.repeat);
     ui.vertical_centered(|ui| {
         ui.horizontal(|ui| {
             let buttons_w = 5.0 * 34.0 + 10.0;
@@ -128,25 +137,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             if icon_button(ui, "⏮", "Previous", 16.0, None).clicked() {
                 app.player.prev();
             }
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-            ui.painter().circle_filled(rect.center(), 16.0, if resp.hovered() { Color32::WHITE } else { theme::TEXT });
-            let busy = app.player.buffering();
-            if busy {
-                // A slow ring instead of a busy spinner: redrawn only at the loading repaint rate.
-                let t = ui.input(|i| i.time) as f32;
-                let a = t * 4.0;
-                let pts: Vec<Pos2> = (0..12).map(|k| {
-                    let ang = a + k as f32 * 0.35;
-                    rect.center() + Vec2::new(ang.cos(), ang.sin()) * 8.0
-                }).collect();
-                ui.painter().add(egui::Shape::line(pts, (2.0, theme::BG)));
-            } else {
-                let icon = if status == Status::Playing { "⏸" } else { "▶" };
-                ui.painter().text(rect.center() + Vec2::new(if status == Status::Playing { 0.0 } else { 1.0 }, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), theme::BG);
-            }
-            if resp.on_hover_text("Play / pause (Space)").clicked() {
-                app.player.toggle();
-            }
+            play_button(app, ui);
             if icon_button(ui, "⏭", "Next", 16.0, None).clicked() {
                 app.player.next();
             }
@@ -163,7 +154,30 @@ fn transport(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn seek_bar(app: &mut App, ui: &mut Ui) {
+/// The round play / pause button.
+pub fn play_button(app: &mut App, ui: &mut Ui) {
+    let status = app.player.status;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    ui.painter().circle_filled(rect.center(), 16.0, if resp.hovered() { Color32::WHITE } else { theme::TEXT });
+    if app.player.buffering() {
+        // A slow ring instead of a busy spinner: redrawn only at the loading repaint rate.
+        let t = ui.input(|i| i.time) as f32;
+        let a = t * 4.0;
+        let pts: Vec<Pos2> = (0..12).map(|k| {
+            let ang = a + k as f32 * 0.35;
+            rect.center() + Vec2::new(ang.cos(), ang.sin()) * 8.0
+        }).collect();
+        ui.painter().add(egui::Shape::line(pts, (2.0, theme::BG)));
+    } else {
+        let icon = if status == Status::Playing { "⏸" } else { "▶" };
+        ui.painter().text(rect.center() + Vec2::new(if status == Status::Playing { 0.0 } else { 1.0 }, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), theme::BG);
+    }
+    if resp.on_hover_text("Play / pause (Space)").clicked() {
+        app.player.toggle();
+    }
+}
+
+pub fn seek_bar(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
     let pos = app.player.position();
     let dur = app.player.duration().unwrap_or(0.0);
@@ -246,23 +260,57 @@ fn seek_bar(app: &mut App, ui: &mut Ui) {
 
 fn right_side(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
-    // Volume (typed % box, slider, mute button) — laid out right to left.
+    volume(app, ui, true, 96.0);
+    ui.add_space(8.0);
+    if icon_button(ui, "🗗", "Mini player (Ctrl+M)", 14.0, None).clicked() {
+        super::mini::toggle(app);
+    }
+    let q_on = app.prefs.queue_open;
+    if icon_button(ui, "☰", "Queue (Ctrl+Q)", 15.0, if q_on { Some(accent.text) } else { None }).clicked() {
+        app.prefs.queue_open = !q_on;
+        app.save_prefs();
+    }
+    viz_button(app, ui);
+    if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
+        if icon_button(ui, "⬇", "Save this song to a folder", 15.0, None).clicked() {
+            app.actions.push(Action::Download(o));
+        }
+    }
+}
+
+pub fn viz_button(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let v_on = app.prefs.viz_open;
+    if icon_button(ui, "📶", "Visualizer (V)", 14.0, if v_on { Some(accent.text) } else { None }).clicked() {
+        app.prefs.viz_open = !v_on;
+        app.save_prefs();
+    }
+}
+
+/// Volume, laid out right to left: the typed % box (if `with_text`), the slider, the mute
+/// button. Scrolling over any of them changes the volume.
+pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
     let vol = app.player.volume;
     let muted = app.player.muted;
-    let text = app.bar.volume_text.get_or_insert_with(|| format!("{}%", (vol * 100.0).round()));
-    let resp = ui.add(egui::TextEdit::singleline(text).desired_width(40.0).font(FontId::proportional(11.5)).align(egui::Align2::RIGHT_CENTER));
-    let resp = resp.on_hover_text("Volume in percent — type a value from 0% to 300%");
-    if resp.lost_focus() {
-        if let Ok(v) = text.trim().trim_end_matches('%').trim().parse::<f32>() {
-            app.player.set_volume(v / 100.0);
+    let mut area = Rect::NOTHING;
+    if with_text {
+        let text = app.bar.volume_text.get_or_insert_with(|| format!("{}%", (vol * 100.0).round()));
+        let resp = ui.add(egui::TextEdit::singleline(text).desired_width(40.0).font(FontId::proportional(11.5)).align(egui::Align2::RIGHT_CENTER));
+        let resp = resp.on_hover_text("Volume in percent — type a value from 0% to 300%");
+        if resp.lost_focus() {
+            if let Ok(v) = text.trim().trim_end_matches('%').trim().parse::<f32>() {
+                app.player.set_volume(v / 100.0);
+            }
+            app.bar.volume_text = None;
+        } else if !resp.has_focus() {
+            app.bar.volume_text = None;
         }
-        app.bar.volume_text = None;
-    } else if !resp.has_focus() {
-        app.bar.volume_text = None;
+        area = resp.rect;
     }
     let mut v = if muted { 0.0 } else { vol };
     let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
-    let r = ui.add_sized([96.0, 18.0], slider);
+    let r = ui.add_sized([slider_w, 18.0], slider);
+    let r = if with_text { r } else { r.on_hover_text(format!("Volume {}%", (vol * 100.0).round())) };
     if r.changed() {
         app.player.set_volume(v);
     }
@@ -271,8 +319,7 @@ fn right_side(app: &mut App, ui: &mut Ui) {
     if mute.clicked() {
         app.player.toggle_mute();
     }
-    // Scroll over the speaker, the slider or the % box to change the volume.
-    let area = mute.rect.union(r.rect).union(resp.rect);
+    let area = area.union(mute.rect).union(r.rect);
     if ui.rect_contains_pointer(area) {
         let notches: f32 = ui.input(|i| {
             i.events
@@ -301,21 +348,5 @@ fn right_side(app: &mut App, ui: &mut Ui) {
         }
     } else {
         app.bar.wheel = 0.0;
-    }
-    ui.add_space(8.0);
-    let q_on = app.prefs.queue_open;
-    if icon_button(ui, "☰", "Queue (Ctrl+Q)", 15.0, if q_on { Some(accent.text) } else { None }).clicked() {
-        app.prefs.queue_open = !q_on;
-        app.save_prefs();
-    }
-    let v_on = app.prefs.viz_open;
-    if icon_button(ui, "📶", "Visualizer (V)", 14.0, if v_on { Some(accent.text) } else { None }).clicked() {
-        app.prefs.viz_open = !v_on;
-        app.save_prefs();
-    }
-    if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
-        if icon_button(ui, "⬇", "Save this song to a folder", 15.0, None).clicked() {
-            app.actions.push(Action::Download(o));
-        }
     }
 }

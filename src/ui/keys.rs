@@ -22,6 +22,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("filter", "Filter the current list", &["Ctrl+KeyF"]),
     ("queue", "Show / hide the queue", &["Ctrl+KeyQ"]),
     ("visualizer", "Show / hide the visualizer", &["KeyV"]),
+    ("miniPlayer", "Mini player / full player", &["Ctrl+KeyM"]),
     ("back", "Go back", &["Alt+ArrowLeft"]),
     ("goSongs", "Open All songs", &["Alt+Digit1"]),
     ("goBands", "Open Bands", &["Alt+Digit2"]),
@@ -195,6 +196,10 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 }
 
 fn run(app: &mut App, ctx: &egui::Context, id: &str) {
+    // The mini player has no lists or search box to act on.
+    if app.prefs.mini && matches!(id, "search" | "filter" | "back" | "goSongs" | "goBands" | "goStats" | "editTags" | "songInfo" | "deleteSongs" | "selectAll") {
+        return;
+    }
     let p = &mut app.player;
     match id {
         "playPause" => p.toggle(),
@@ -228,6 +233,7 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str) {
             Route::Songs | Route::Band(_) | Route::Playlist(_) => app.songs.focus_filter = true,
             _ => {}
         },
+        "queue" if app.prefs.mini => super::mini::toggle_queue(app),
         "queue" => {
             app.prefs.queue_open = !app.prefs.queue_open;
             app.queue_scroll = app.prefs.queue_open;
@@ -237,6 +243,7 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str) {
             app.prefs.viz_open = !app.prefs.viz_open;
             app.save_prefs();
         }
+        "miniPlayer" => super::mini::toggle(app),
         "back" => app.actions.push(Action::Back),
         "goSongs" => app.actions.push(Action::Go(Route::Songs)),
         "goBands" => app.actions.push(Action::Go(Route::Bands)),

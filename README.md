@@ -20,8 +20,9 @@ core while playing. It runs on **Windows and Linux**.
 | **Waveform seek bar** | The progress bar shows the song's waveform – played part in colour, the rest grey. Click or drag to jump. |
 | **Volume up to 300 %** | Type an exact percentage next to the volume slider. Above 100 % is a boost – loud songs can distort. |
 | **Cover finder** | In *Edit tags*, right-click the picture (or *Find online*) to get matching artwork from YouTube Music, Deezer and Apple Music. |
-| **Resizable panels** | Drag the edges of the sidebar, the queue and the visualizer. Plus a band card size slider and *Interface size* in Settings (Ctrl + / Ctrl −). |
-| **Visualizer** | Optional strip above the player bar (button next to the queue button, or `V`). Switch between Bars, Mirror, Wave and Circle in its corner. It only redraws while music plays. |
+| **Resizable panels** | Drag the edges of the sidebar (the visualizer grows with it) and the queue. Plus a band card size slider and *Interface size* in Settings (Ctrl + / Ctrl −). |
+| **Visualizer** | Optional square at the bottom of the sidebar (button next to the queue button, or `V`). Click it for the next style, or pick Bars, Mirror, Wave or Circle (the cover inside a ring) from its heading. It only redraws while music plays. |
+| **Mini player** | A small window with just the song, previous / play / next, the seek bar and volume (button next to the queue button, or `Ctrl+M`). Drop-downs for the queue and the visualizer, a pin to keep it above other windows, and a button back to the full player, which returns to where it was. Playr reopens in whichever one you closed it in. |
 | **Media keys** | Keyboard media keys work even when Playr is in the background, and Windows shows the song in its media overlay (MPRIS on Linux). |
 | **Formats** | MP3, FLAC, M4A/AAC, ALAC, OGG Vorbis, WAV play natively; anything else ffmpeg can read (Opus/WebM, WMA, …) plays through ffmpeg. |
 | **Right-click menu** | Play next / add to queue, **edit tags** (one song or many at once), rename file, **convert to MP3** (one or many), set a rating, move/copy to a folder, show in folder, song stats, delete (to the Recycle Bin / Trash). |
@@ -34,7 +35,7 @@ core while playing. It runs on **Windows and Linux**.
 
 All shortcuts can be changed in **Settings → Keyboard shortcuts** (click one, press new keys). Defaults:
 `Space` play/pause · `Ctrl+→/←` next/previous · `Shift+→/←` ±10 s · `Ctrl+↑/↓` volume · `M` mute · `Ctrl+K` or `/` YouTube search ·
-`Ctrl+F` filter list · `Ctrl+S` shuffle · `Ctrl+R` repeat · `Ctrl+Q` queue · `V` visualizer · `Enter` play selected · `F2` edit tags · `I` song info ·
+`Ctrl+F` filter list · `Ctrl+S` shuffle · `Ctrl+R` repeat · `Ctrl+Q` queue · `V` visualizer · `Ctrl+M` mini player · `Enter` play selected · `F2` edit tags · `I` song info ·
 `Delete` delete selected · `Ctrl+A` select all · `Alt+1/2/3` songs/bands/stats · `Alt+←` back · `Ctrl+=/−/0` interface size
 
 ---

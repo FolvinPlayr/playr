@@ -134,7 +134,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
                         let art = egui::Rect::from_min_size(rect.min, Vec2::splat(card));
                         let picked = app.bands_view.picked.contains(&b.key);
-                        if resp.hovered() || picked {
+                        // By pointer position, not resp.hovered(): the shuffle button on top takes the
+                        // hover, which would hide the button, which gives the hover back… (blinking).
+                        let over = ui.rect_contains_pointer(rect);
+                        if over || picked {
                             ui.painter().rect_filled(rect.expand(5.0), radius + 3, if picked { accent.main.gamma_multiply(0.25) } else { theme::SURFACE });
                         }
                         widgets::mosaic(ui, &mut app.images, &b.covers, art, &b.key, radius);
@@ -143,7 +146,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.painter().text(art.right_top() + Vec2::new(-16.0, 16.0), Align2::CENTER_CENTER, "✓", FontId::proportional(13.0), Color32::WHITE);
                         }
                         // Shuffle button on hover.
-                        if resp.hovered() && !app.bands_view.mixing {
+                        if over && !app.bands_view.mixing {
                             let c = art.right_bottom() + Vec2::new(-24.0, -24.0);
                             let fab = egui::Rect::from_center_size(c, Vec2::splat(36.0));
                             let fab_resp = ui.interact(fab, ui.scope_id().with(("fab", &b.key)), Sense::click());

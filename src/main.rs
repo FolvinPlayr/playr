@@ -47,10 +47,14 @@ fn main() {
             let (w, h) = img.dimensions();
             egui::IconData { rgba: img.into_raw(), width: w, height: h }
         });
+    let mini_width = ui::mini::saved_width(&core);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Playr")
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([560.0, 420.0])
+        .with_inner_size(match mini_width {
+            Some(w) => [w, 140.0],
+            None => [1280.0, 800.0],
+        })
+        .with_min_inner_size(if mini_width.is_some() { [300.0, 100.0] } else { ui::mini::FULL_MIN.into() })
         .with_app_id("playr");
     if let Some(icon) = icon {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

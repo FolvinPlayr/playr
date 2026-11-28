@@ -69,7 +69,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 });
             });
             ui.add_space(2.0);
-            let bottom_h = 40.0;
+            // Settings at the bottom, and the visualizer (a square as wide as the sidebar) above it.
+            let viz_h = if app.prefs.viz_open { ui.available_width() + 34.0 } else { 0.0 };
+            let bottom_h = 40.0 + viz_h;
             let list_h = (ui.available_height() - bottom_h).max(40.0);
             egui::ScrollArea::vertical().id_salt("playlists").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 if lib.snap.playlists.is_empty() {
@@ -119,6 +121,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     });
                 }
                 nav(app, ui, "⚙", "Settings", None, Route::Settings);
+                if app.prefs.viz_open {
+                    ui.add_space(6.0);
+                    super::viz::sidebar_block(app, ui);
+                }
             });
         });
 }

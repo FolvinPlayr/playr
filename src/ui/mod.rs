@@ -7,6 +7,7 @@ mod dialogs;
 mod images;
 mod keys;
 mod media_keys;
+pub mod mini;
 mod playerbar;
 mod queue;
 mod search;
@@ -52,7 +53,6 @@ pub struct UiPrefs {
     pub queue_open: bool,
     pub viz_open: bool,
     pub viz_mode: String,
-    pub viz_height: f32,
     /// Sort per list kind ("all", "band", "playlist") → (key, descending).
     pub sorts: HashMap<String, (String, bool)>,
     pub band_sort: String,
@@ -63,6 +63,15 @@ pub struct UiPrefs {
     pub queue_width: f32,
     /// Song list columns the user collapsed ("album", "plays", ...).
     pub hidden_cols: HashSet<String>,
+    /// Showing the mini player instead of the full window.
+    pub mini: bool,
+    pub mini_width: f32,
+    /// The queue drop-down of the mini player is open.
+    pub mini_queue: bool,
+    pub mini_on_top: bool,
+    /// The full window's place before the mini player: [x, y, width, height].
+    pub full_window: Option<[f32; 4]>,
+    pub full_maximized: bool,
 }
 
 impl Default for UiPrefs {
@@ -71,7 +80,6 @@ impl Default for UiPrefs {
             queue_open: false,
             viz_open: false,
             viz_mode: "bars".into(),
-            viz_height: 120.0,
             sorts: HashMap::new(),
             band_sort: "name".into(),
             card_size: 150.0,
@@ -80,6 +88,12 @@ impl Default for UiPrefs {
             sidebar_width: 220.0,
             queue_width: 320.0,
             hidden_cols: HashSet::new(),
+            mini: false,
+            mini_width: mini::DEFAULT_WIDTH,
+            mini_queue: false,
+            mini_on_top: false,
+            full_window: None,
+            full_maximized: false,
         }
     }
 }
@@ -110,6 +124,7 @@ pub struct App {
     pub jobs_open: bool,
     pub viz: viz::Viz,
     pub bar: playerbar::Bar,
+    pub mini: mini::Mini,
     media_keys: media_keys::MediaKeys,
     /// Scroll the queue to the playing song on its next draw.
     pub queue_scroll: bool,
@@ -195,6 +210,7 @@ impl App {
             jobs_open: false,
             viz: viz::Viz::default(),
             bar: playerbar::Bar::default(),
+            mini: mini::Mini::default(),
             media_keys: media_keys::MediaKeys::new(cc),
             queue_scroll: false,
             queue_drag: None,
@@ -434,26 +450,27 @@ impl eframe::App for App {
         self.update_title();
         keys::handle(self, &ctx);
 
-        playerbar::show(self, ui);
-        if self.prefs.viz_open {
-            viz::show(self, ui);
+        if self.prefs.mini {
+            mini::show(self, ui);
+        } else {
+            playerbar::show(self, ui);
+            sidebar::show(self, ui);
+            if self.prefs.queue_open {
+                queue::show(self, ui);
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::BG))
+                .show(ui, |ui| {
+                    search::top_bar(self, ui);
+                    match self.route.clone() {
+                        Route::Songs | Route::Band(_) | Route::Playlist(_) => songs::show(self, ui),
+                        Route::Bands => bands::show(self, ui),
+                        Route::Stats => stats_view::show(self, ui),
+                        Route::Settings => settings_view::show(self, ui),
+                    }
+                });
+            search::results_popup(self, &ctx);
         }
-        sidebar::show(self, ui);
-        if self.prefs.queue_open {
-            queue::show(self, ui);
-        }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG))
-            .show(ui, |ui| {
-                search::top_bar(self, ui);
-                match self.route.clone() {
-                    Route::Songs | Route::Band(_) | Route::Playlist(_) => songs::show(self, ui),
-                    Route::Bands => bands::show(self, ui),
-                    Route::Stats => stats_view::show(self, ui),
-                    Route::Settings => settings_view::show(self, ui),
-                }
-            });
-        search::results_popup(self, &ctx);
         dialogs::show(self, &ctx);
         if self.jobs_open {
             toasts::jobs_window(self, &ctx);
