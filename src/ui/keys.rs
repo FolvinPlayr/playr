@@ -196,8 +196,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 }
 
 fn run(app: &mut App, ctx: &egui::Context, id: &str) {
-    // The mini player has no lists or search box to act on.
-    if app.prefs.mini && matches!(id, "search" | "filter" | "back" | "goSongs" | "goBands" | "goStats" | "editTags" | "songInfo" | "deleteSongs" | "selectAll") {
+    // The mini player has no song lists or YouTube search; Ctrl+F finds a song in its queue.
+    if app.prefs.mini && id == "filter" {
+        return super::mini::start_find(app);
+    }
+    if app.prefs.mini && matches!(id, "search" | "back" | "goSongs" | "goBands" | "goStats" | "editTags" | "songInfo" | "deleteSongs" | "selectAll") {
         return;
     }
     let p = &mut app.player;

@@ -1,12 +1,13 @@
 //! The mini player: the playing song, previous / play / next, the seek bar, volume, and two
-//! drop-downs (the queue and the visualizer). The window shrinks to fit and grows downward
-//! when a drop-down opens.
+//! drop-downs (the queue, with "find in queue", and the visualizer). The window shrinks to fit
+//! and grows downward when a drop-down opens.
 
 use super::actions::{self, plural};
 use super::playerbar;
 use super::theme;
 use super::widgets::{self, icon_button};
 use super::App;
+use crate::model::norm;
 use egui::{FontId, Pos2, Rect, RichText, Sense, Ui, Vec2, ViewportCommand, WindowLevel};
 
 pub const DEFAULT_WIDTH: f32 = 460.0;
@@ -22,6 +23,72 @@ const NO_MAX: Vec2 = Vec2::splat(16384.0);
 pub struct Mini {
     /// The (height, zoom) the window was last fitted to; None until the first fit.
     fitted: Option<(f32, f32)>,
+    /// "Find in queue", while its box is open.
+    find: Option<Find>,
+}
+
+/// Typing jumps the queue to the first song whose title or band contains the text; nothing
+/// is hidden. Enter / Shift+Enter step through the matches, Ctrl+Enter plays the one found.
+#[derive(Default)]
+struct Find {
+    query: String,
+    focus: bool,
+    /// Queue positions that match, and which of them is shown.
+    matches: Vec<usize>,
+    at: usize,
+    /// (query, queue version) the matches were worked out for.
+    key: (String, u64),
+}
+
+/// Opens the queue drop-down (if needed) with the find box focused.
+pub fn start_find(app: &mut App) {
+    if !app.prefs.mini_queue {
+        toggle_queue(app);
+    }
+    app.mini.find.get_or_insert_with(Find::default).focus = true;
+}
+
+fn close_find(app: &mut App) {
+    app.mini.find = None;
+    app.queue_mark = None;
+}
+
+/// Brings the shown match into view and outlines it.
+fn show_match(app: &mut App) {
+    let Some(f) = &app.mini.find else { return };
+    let hit = f.matches.get(f.at).copied();
+    app.queue_mark = hit.and_then(|i| app.player.queue.get(i)).map(|q| q.qid);
+    if hit.is_some() {
+        app.queue_reveal = hit;
+    }
+}
+
+/// Works the matches out again if the text or the queue changed. Returns true if it did.
+fn update_matches(app: &mut App) -> bool {
+    let version = app.player.queue_version;
+    let Some(f) = &mut app.mini.find else { return false };
+    let q = norm(f.query.trim());
+    if f.key.0 == q && f.key.1 == version {
+        return false;
+    }
+    let lib = &app.lib;
+    f.matches = if q.is_empty() {
+        Vec::new()
+    } else {
+        app.player
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                let (title, band) = actions::item_title(lib, &it.item);
+                norm(&title).contains(&q) || norm(&band).contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+    f.at = 0;
+    f.key = (q, version);
+    true
 }
 
 /// The mini player's width if Playr was closed in it (so it can open straight into it).
@@ -210,19 +277,79 @@ fn queue(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
     ui.allocate_ui(Vec2::new(w, QUEUE_H), |ui| {
         ui.set_min_size(Vec2::new(w, QUEUE_H));
-        let from = app.player.context.as_ref().map(|c| format!("Playing from {}", c.label)).unwrap_or_else(|| "Queue".into());
-        widgets::split_row(
-            ui,
-            |ui| {
-                ui.label(RichText::new(from).size(12.0).color(theme::TEXT_3));
-            },
-            |ui| {
-                let upcoming = app.player.index.map(|i| app.player.queue.len().saturating_sub(i + 1)).unwrap_or(0);
-                if upcoming > 0 && ui.small_button("Clear").on_hover_text("Remove the songs after the current one").clicked() {
-                    app.player.clear_upcoming();
-                }
-            },
-        );
+        if app.mini.find.is_some() {
+            find_row(app, ui);
+        } else {
+            let from = app.player.context.as_ref().map(|c| format!("Playing from {}", c.label)).unwrap_or_else(|| "Queue".into());
+            widgets::split_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(from).size(12.0).color(theme::TEXT_3));
+                },
+                |ui| {
+                    let upcoming = app.player.index.map(|i| app.player.queue.len().saturating_sub(i + 1)).unwrap_or(0);
+                    if upcoming > 0 && ui.small_button("Clear").on_hover_text("Remove the songs after the current one").clicked() {
+                        app.player.clear_upcoming();
+                    }
+                    if icon_button(ui, "🔍", "Find in queue (Ctrl+F)", 12.0, None).clicked() {
+                        start_find(app);
+                    }
+                },
+            );
+        }
         super::queue::list(app, ui);
+    });
+}
+
+/// The find box over the queue: the text, "2 / 5", and ✕ to close it.
+fn find_row(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, "✕", "Close (Esc)", 11.0, None).clicked() {
+                close_find(app);
+                return;
+            }
+            let Some(f) = &app.mini.find else { return };
+            if !f.query.trim().is_empty() {
+                let (text, color) = match f.matches.len() {
+                    0 => ("no match".to_string(), theme::BAD),
+                    n => (format!("{} / {n}", f.at + 1), theme::TEXT_3),
+                };
+                ui.label(RichText::new(text).size(11.5).color(color));
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let Some(f) = &mut app.mini.find else { return };
+                let resp = ui.add(egui::TextEdit::singleline(&mut f.query).id_salt("mini-find").hint_text("🔍 Find in queue…").desired_width(ui.available_width()));
+                if std::mem::take(&mut f.focus) {
+                    let query = f.query.clone();
+                    widgets::focus_select_all(ui, &resp, &query);
+                }
+                if widgets::escaped(ui, &resp) {
+                    close_find(app);
+                    return;
+                }
+                if resp.changed() && update_matches(app) {
+                    show_match(app);
+                }
+                // Enter: next match, Shift+Enter: previous, Ctrl+Enter: play it.
+                // (egui takes the focus away on Enter, so give it back.)
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let mods = ui.input(|i| i.modifiers);
+                    update_matches(app);
+                    let Some(f) = &mut app.mini.find else { return };
+                    let n = f.matches.len();
+                    if n > 0 {
+                        if mods.ctrl {
+                            let i = f.matches[f.at];
+                            app.player.jump(i);
+                        } else {
+                            f.at = if mods.shift { (f.at + n - 1) % n } else { (f.at + 1) % n };
+                        }
+                        show_match(app);
+                    }
+                    resp.request_focus();
+                }
+            });
+        });
     });
 }

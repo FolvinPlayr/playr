@@ -72,7 +72,10 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     app.queue_scroll = false;
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("queue-list");
-    if scroll_to_current {
+    if let Some(i) = app.queue_reveal.take() {
+        let view = ui.available_height();
+        area = area.vertical_scroll_offset((i as f32 * ROW - (view - ROW) / 2.0).max(0.0));
+    } else if scroll_to_current {
         if let Some(c) = current {
             area = area.vertical_scroll_offset((c as f32 * ROW - 40.0).max(0.0));
         }
@@ -115,6 +118,9 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(rect, 5, accent.main.gamma_multiply(0.22));
             } else if over {
                 ui.painter().rect_filled(rect, 5, theme::HOVER);
+            }
+            if app.queue_mark == Some(q.qid) {
+                ui.painter().rect_stroke(rect.shrink(1.0), 5, (1.5, accent.main), egui::StrokeKind::Inside);
             }
             let (title, band) = actions::item_title(&lib, &q.item);
             let (key, dur) = match &q.item {
