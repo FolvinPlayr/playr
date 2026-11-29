@@ -12,11 +12,13 @@ use std::collections::HashSet;
 pub const ROW_H: f32 = 26.0;
 const NUM_W: f32 = 46.0;
 const RATING_W: f32 = 92.0;
-const PLAYS_W: f32 = 56.0;
-const TIME_W: f32 = 62.0;
+const PLAYS_W: f32 = 72.0;
+const TIME_W: f32 = 66.0;
 const STAR: f32 = 14.0;
 /// Width a hidden column shrinks to (just its "+" button).
 const COLLAPSED_W: f32 = 22.0;
+/// Room for the "−" that hides a column, at the right end of its header.
+const MINUS_W: f32 = 16.0;
 
 #[derive(Default)]
 pub struct TrackList {
@@ -164,6 +166,16 @@ impl Col {
     fn right_aligned(self) -> bool {
         matches!(self, Col::Num | Col::Plays | Col::Time)
     }
+
+    /// Where a cell's text goes: every column but "#" keeps its right end free for the
+    /// header's "−", so right-aligned values line up with their name, not under the "−".
+    fn text_rect(self, cell: Rect) -> Rect {
+        if self.right_aligned() && self != Col::Num {
+            cell.with_max_x(cell.right() - MINUS_W)
+        } else {
+            cell
+        }
+    }
 }
 
 /// Column layout: (column, width, hidden). Hidden columns shrink to a "+" slot and the text
@@ -237,16 +249,13 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
         let active = key.is_some_and(|k| k == sort.0);
         let text = if active { format!("{} {}", col.label(), if sort.1 { "▾" } else { "▴" }) } else { col.label().to_string() };
         let color = if active { accent.text } else { theme::TEXT_3 };
-        // The "−" sits at the outer end of the name (left of right-aligned names).
-        let mut label_rect = cell;
+        // The "−" always sits at the right end of the column.
+        let mut label_rect = col.text_rect(cell);
         if col != Col::Num {
-            let minus = if col.right_aligned() {
-                label_rect.min.x += 16.0;
-                Rect::from_center_size(Pos2::new(cell.left() + 7.0, cell.center().y), Vec2::splat(16.0))
-            } else {
-                label_rect.max.x -= 16.0;
-                Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0))
-            };
+            if !col.right_aligned() {
+                label_rect.max.x -= MINUS_W;
+            }
+            let minus = Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0));
             let resp = ui.interact(minus, ui.scope_id().with(("hide-col", col.key())), Sense::click());
             let color = if resp.hovered() { accent.text } else { theme::TEXT_3.gamma_multiply(0.7) };
             ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", FontId::proportional(14.0), color);
@@ -351,6 +360,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                 if hidden {
                     continue;
                 }
+                let r = col.text_rect(r);
                 match col {
                     Col::Num => {
                         if playing {
