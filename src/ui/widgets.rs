@@ -148,13 +148,30 @@ pub fn mosaic(ui: &Ui, images: &mut Images, covers: &[i64], rect: Rect, seed: &s
 
 /// A flat icon button (a symbol, with a tooltip).
 pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, size: f32, active: Option<Color32>) -> Response {
-    let text = egui::RichText::new(icon).size(size).color(active.unwrap_or(theme::TEXT_2));
-    let resp = ui.add(egui::Button::new(text).frame(false).min_size(Vec2::splat(size + 10.0)));
+    let mut color = active.unwrap_or(theme::TEXT_2);
+    if !ui.is_enabled() {
+        color = color.gamma_multiply(0.4);
+    }
+    let galley = ui.painter().layout_no_wrap(icon.to_string(), FontId::proportional(size), color);
+    let side = size + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(side.max(galley.size().x + 10.0), side), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     if resp.hovered() {
-        ui.painter().rect_filled(resp.rect, 4, theme::HOVER);
+        ui.painter().rect_filled(rect, 4, theme::HOVER);
     }
+    paint_ink_centered(ui, galley, rect.center(), color);
     resp
+}
+
+/// Paints text so its drawn pixels — not its line box — are centred on `center`. Symbols come
+/// from different fonts (🔀 and ⏭ don't share a baseline) and digits have no descenders, so
+/// centring the line box leaves them visibly high or low.
+pub fn paint_ink_centered(ui: &Ui, galley: std::sync::Arc<egui::Galley>, center: Pos2, color: Color32) {
+    let ppp = ui.ctx().pixels_per_point();
+    let pos = center - galley.mesh_bounds.center().to_vec2();
+    let pos = Pos2::new((pos.x * ppp).round() / ppp, (pos.y * ppp).round() / ppp);
+    ui.painter().galley(pos, galley, color);
 }
 
 /// A small rounded label ("LIVE", "IN LIBRARY", "WEBM").

@@ -26,7 +26,7 @@ const WHEEL_STEP: f32 = 0.05;
 pub fn show(app: &mut App, ui: &mut Ui) {
     egui::Panel::bottom("player")
         .exact_size(70.0)
-        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::symmetric(12, 8)))
+        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::symmetric(12, 5)))
         .show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
             let left_w = (full.width() * 0.27).clamp(200.0, 360.0);
@@ -39,7 +39,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 right_side(app, ui)
             });
-            ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 8.0), full.right_top() + Vec2::new(12.0, -8.0)], (1.0, theme::BORDER));
+            ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 5.0), full.right_top() + Vec2::new(12.0, -5.0)], (1.0, theme::BORDER));
         });
 }
 
@@ -126,7 +126,12 @@ fn transport(app: &mut App, ui: &mut Ui) {
     let p = &app.player;
     let (shuffle, repeat) = (p.shuffle, p.repeat);
     ui.vertical_centered(|ui| {
-        ui.horizontal(|ui| {
+        // Buttons (34) + gap + waveform (22) fill the bar's 60 px exactly.
+        ui.spacing_mut().item_spacing.y = 4.0;
+        // A row of the play button's full height from the start: `ui.horizontal` begins short
+        // and only grows at the play button, so the buttons before it would sit higher.
+        let row = Vec2::new(ui.available_width(), 34.0);
+        ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let buttons_w = 5.0 * 34.0 + 10.0;
             ui.add_space(((ui.available_width() - buttons_w) / 2.0).max(0.0));
             let on = |b: bool| if b { Some(accent.text) } else { None };
@@ -169,8 +174,10 @@ pub fn play_button(app: &mut App, ui: &mut Ui) {
         }).collect();
         ui.painter().add(egui::Shape::line(pts, (2.0, theme::BG)));
     } else {
-        let icon = if status == Status::Playing { "⏸" } else { "▶" };
-        ui.painter().text(rect.center() + Vec2::new(if status == Status::Playing { 0.0 } else { 1.0 }, 0.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), theme::BG);
+        let playing = status == Status::Playing;
+        let galley = ui.painter().layout_no_wrap((if playing { "⏸" } else { "▶" }).into(), FontId::proportional(16.0), theme::BG);
+        // A triangle looks centred when its middle (not its box) is: nudge ▶ right a little.
+        widgets::paint_ink_centered(ui, galley, rect.center() + Vec2::new(if playing { 0.0 } else { 1.0 }, 0.0), theme::BG);
     }
     if resp.on_hover_text("Play / pause (Space)").clicked() {
         app.player.toggle();
@@ -199,9 +206,9 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
     } else {
         app.bar.wave = None;
     }
-    ui.horizontal(|ui| {
-        let shown = app.bar.drag.map(|f| f as f64 * dur).unwrap_or(pos);
-        ui.label(RichText::new(fmt_time(shown)).size(11.5).color(theme::TEXT_3).monospace());
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let shown =app.bar.drag.map(|f| f as f64 * dur).unwrap_or(pos);
+        time_label(ui, fmt_time(shown));
         let w = (ui.available_width() - 48.0).max(60.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
         let progress = if dur > 0.0 { (shown / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -254,8 +261,15 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
-        ui.label(RichText::new(if dur > 0.0 { fmt_time(dur) } else { "–:––".into() }).size(11.5).color(theme::TEXT_3).monospace());
+        time_label(ui, if dur > 0.0 { fmt_time(dur) } else { "–:––".into() });
     });
+}
+
+/// A position / length next to the waveform, its digits centred on the waveform's middle.
+fn time_label(ui: &mut Ui, text: String) {
+    let galley = ui.painter().layout_no_wrap(text, FontId::monospace(11.5), theme::TEXT_3);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x, 22.0), Sense::hover());
+    widgets::paint_ink_centered(ui, galley, rect.center(), theme::TEXT_3);
 }
 
 fn right_side(app: &mut App, ui: &mut Ui) {
@@ -319,7 +333,11 @@ pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
     }
     let mut v = if muted { 0.0 } else { vol };
     let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
-    let r = ui.add_sized([slider_w, 18.0], slider);
+    // Natural height (interact_size): squeezing it shorter pushes it down out of line.
+    let r = ui.scope(|ui| {
+        ui.spacing_mut().slider_width = slider_w;
+        ui.add(slider)
+    }).inner;
     let r = if with_text { r } else { r.on_hover_text(format!("Volume {}%", (vol * 100.0).round())) };
     if r.changed() {
         app.player.set_volume(v);
