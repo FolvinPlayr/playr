@@ -42,13 +42,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// The queued songs, filling the space given: double-click to play, drag to reorder.
+/// The queued songs, filling the space given: double-click to play, drag to reorder,
+/// and songs dragged over from a song list drop in between.
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let accent = theme::accent(&app.settings.accent);
     let n = app.player.queue.len();
     if n == 0 {
-        ui.add_space(30.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new("Nothing playing yet.").color(theme::TEXT_3)));
+        // Nothing queued: the whole panel takes songs dropped from a song list.
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let over = app.song_drag.is_some() && ui.rect_contains_pointer(rect);
+        if over {
+            ui.painter().rect_stroke(rect.shrink(2.0), 6, (2.0, accent.main), egui::StrokeKind::Inside);
+            if ui.input(|i| i.pointer.any_released()) {
+                if let Some(ids) = app.song_drag.take() {
+                    app.player.insert_at(0, ids.into_iter().map(|id| Item::Local { id }).collect());
+                }
+            }
+        }
+        let text = if over { "Drop to play" } else { "Nothing playing yet." };
+        ui.painter().text(Pos2::new(rect.center().x, rect.top() + 40.0), Align2::CENTER_CENTER, text, FontId::proportional(14.0), theme::TEXT_3);
         return;
     }
     let current = app.player.index;
@@ -70,19 +82,26 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let released = ui.input(|i| i.pointer.any_released());
     let mut drop_at: Option<usize> = None;
     let mut list_rect = Rect::NOTHING;
+    let mut song_drop: Option<usize> = None;
     area.show_rows(ui, ROW, n, |ui, range| {
         let top = ui.cursor().top() - range.start as f32 * ROW;
         list_rect = ui.clip_rect();
         // Where the dragged song would land: the gap nearest the pointer.
         let target = |p: Pos2| (((p.y - top) / ROW).round().max(0.0) as usize).min(n);
-        if let (Some(_), Some(p)) = (app.queue_drag, pointer) {
+        // Songs dragged from a song list count only once the pointer is over the queue.
+        let songs_over = app.song_drag.is_some() && pointer.is_some_and(|p| list_rect.contains(p));
+        if let (true, Some(p)) = (app.queue_drag.is_some() || songs_over, pointer) {
             let to = target(p);
             let y = top + to as f32 * ROW;
             let clip = ui.clip_rect();
             ui.painter().with_clip_rect(clip).hline(clip.left() + 2.0..=clip.right() - 2.0, y, (3.0, accent.main));
             ui.painter().with_clip_rect(clip).circle_filled(Pos2::new(clip.left() + 4.0, y), 4.0, accent.main);
             if released {
-                drop_at = Some(to);
+                if songs_over {
+                    song_drop = Some(to);
+                } else {
+                    drop_at = Some(to);
+                }
             }
         }
         for i in range {
@@ -91,7 +110,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             let is_cur = Some(i) == current;
             let past = current.is_some_and(|c| i < c);
             // By pointer position: the ✕ button takes the hover from the row (see bands.rs).
-            let over = ui.rect_contains_pointer(rect) && app.queue_drag.is_none();
+            let over = ui.rect_contains_pointer(rect) && app.queue_drag.is_none() && app.song_drag.is_none();
             if is_cur {
                 ui.painter().rect_filled(rect, 5, accent.main.gamma_multiply(0.22));
             } else if over {
@@ -172,20 +191,15 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                         });
                     });
             }
-            // …and the list scrolls when it's dragged near the top or bottom edge.
-            let edge = 36.0;
-            let speed = if p.y < list_rect.top() + edge {
-                (list_rect.top() + edge - p.y).min(edge) / 3.0
-            } else if p.y > list_rect.bottom() - edge {
-                -(p.y - (list_rect.bottom() - edge)).min(edge) / 3.0
-            } else {
-                0.0
-            };
-            if speed != 0.0 {
-                ui.scroll_with_delta(Vec2::new(0.0, speed));
-                ui.ctx().request_repaint();
-            }
+            edge_scroll(ui, list_rect, p);
         }
+    }
+    if let Some(at) = song_drop {
+        if let Some(ids) = app.song_drag.take() {
+            app.player.insert_at(at, ids.into_iter().map(|id| Item::Local { id }).collect());
+        }
+    } else if let Some(p) = pointer.filter(|p| app.song_drag.is_some() && list_rect.contains(*p)) {
+        edge_scroll(ui, list_rect, p);
     }
     if let Some(i) = jump {
         app.player.jump(i);
@@ -196,4 +210,56 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     if let Some((from, to)) = moved {
         app.player.move_item(from, to);
     }
+}
+
+/// Scrolls the list while something is dragged near its top or bottom edge.
+fn edge_scroll(ui: &egui::Ui, list_rect: Rect, p: Pos2) {
+    let edge = 36.0;
+    let speed = if p.y < list_rect.top() + edge {
+        (list_rect.top() + edge - p.y).min(edge) / 3.0
+    } else if p.y > list_rect.bottom() - edge {
+        -(p.y - (list_rect.bottom() - edge)).min(edge) / 3.0
+    } else {
+        0.0
+    };
+    if speed != 0.0 {
+        ui.scroll_with_delta(Vec2::new(0.0, speed));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// While songs are carried from a song list: a label follows the pointer. Letting go anywhere
+/// but the queue (which takes the drop itself, earlier in the frame) cancels the drag.
+pub fn song_drag_ghost(app: &mut App, ctx: &egui::Context) {
+    let Some(ids) = &app.song_drag else { return };
+    let pointer = ctx.input(|i| i.pointer.interact_pos());
+    let Some(p) = pointer.filter(|_| ctx.input(|i| i.pointer.primary_down())) else {
+        app.song_drag = None;
+        return;
+    };
+    let (title, sub) = match ids.as_slice() {
+        [id] => actions::item_title(&app.lib, &Item::Local { id: *id }),
+        _ => (plural(ids.len(), "song"), String::new()),
+    };
+    let sub = if !app.prefs.queue_open {
+        "Drop on the queue button to add at the end".to_string()
+    } else if ids.len() > 1 {
+        "Drop on the queue".to_string()
+    } else {
+        sub
+    };
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    egui::Area::new(egui::Id::unique("song-drag-ghost"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(p + Vec2::new(12.0, -14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).fill(theme::SURFACE_3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_max_width(260.0);
+                ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                if !sub.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(theme::TEXT_3)).truncate());
+                }
+            });
+        });
 }

@@ -130,6 +130,8 @@ pub struct App {
     pub queue_scroll: bool,
     /// Queue position of the song being dragged to a new place.
     pub queue_drag: Option<usize>,
+    /// Songs being carried from a song list to drop into the queue.
+    pub song_drag: Option<Vec<i64>>,
     pub scanning: bool,
     pub scan_progress: Option<(u64, u64)>,
     pub has_ytdlp: bool,
@@ -214,6 +216,7 @@ impl App {
             media_keys: media_keys::MediaKeys::new(cc),
             queue_scroll: false,
             queue_drag: None,
+            song_drag: None,
             scanning: false,
             scan_progress: None,
             has_ytdlp: tools.ytdlp.is_some(),
@@ -470,6 +473,7 @@ impl eframe::App for App {
                     }
                 });
             search::results_popup(self, &ctx);
+            queue::song_drag_ghost(self, &ctx);
         }
         dialogs::show(self, &ctx);
         if self.jobs_open {

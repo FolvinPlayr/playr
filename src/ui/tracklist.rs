@@ -1,5 +1,6 @@
 //! A fast song table: only visible rows are laid out; multi-select with the mouse (click,
-//! Ctrl/Shift-click, press-and-drag) and the keyboard; right-click menu; click stars to rate.
+//! Ctrl/Shift-click, press-and-drag up/down) and the keyboard; right-click menu; click stars
+//! to rate. Dragging a song sideways picks it (or the selection) up to drop into the queue.
 
 use super::actions::{self, Action};
 use super::theme;
@@ -322,9 +323,13 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                     }
                 }
                 list.cursor = Some(row);
-                // Scroll when dragging past the edges.
                 let clip = ui.clip_rect();
-                if p.y < clip.top() + 20.0 {
+                if !clip.x_range().contains(p.x) {
+                    // Dragged out of the list (towards the queue): carry what's selected.
+                    app.song_drag = Some(list.selected_ids(app));
+                    list.drag_from = None;
+                } else if p.y < clip.top() + 20.0 {
+                    // Scroll when dragging past the edges.
                     ui.scroll_with_delta(Vec2::new(0.0, 8.0));
                 } else if p.y > clip.bottom() - 20.0 {
                     ui.scroll_with_delta(Vec2::new(0.0, -8.0));
@@ -410,8 +415,20 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             }
 
             if resp.drag_started() && !mods.shift {
-                list.drag_from = Some(row);
-                list.drag_base = if mods.ctrl { list.selected.clone() } else { HashSet::new() };
+                // Sideways = pick songs up for the queue; up/down = select a range.
+                let sideways = match (ui.input(|i| i.pointer.press_origin()), pointer) {
+                    (Some(o), Some(p)) => (p.x - o.x).abs() > (p.y - o.y).abs(),
+                    _ => false,
+                };
+                if sideways {
+                    if !selected {
+                        list.select(app, row, mods.ctrl, false);
+                    }
+                    app.song_drag = Some(list.selected_ids(app));
+                } else {
+                    list.drag_from = Some(row);
+                    list.drag_base = if mods.ctrl { list.selected.clone() } else { HashSet::new() };
+                }
             }
             if resp.clicked() {
                 let star = resp

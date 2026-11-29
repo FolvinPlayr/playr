@@ -615,6 +615,26 @@ impl Player {
         self.changed_queue();
     }
 
+    /// Puts songs into the queue at position `at` (dropped there from a song list).
+    pub fn insert_at(&mut self, at: usize, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        if self.current().is_none() {
+            return self.play_items(items, None, false, None, true);
+        }
+        let at = at.min(self.queue.len());
+        let count = items.len();
+        let new: Vec<QItem> = items.into_iter().map(|it| self.new_item(it)).collect();
+        self.queue.splice(at..at, new);
+        if let Some(cur) = self.index {
+            if at <= cur {
+                self.index = Some(cur + count);
+            }
+        }
+        self.changed_queue();
+    }
+
     /// Plays one item right now, keeping the rest of the queue after it.
     pub fn play_now(&mut self, item: Item) {
         let Some(i) = self.index.filter(|&i| i < self.queue.len()) else {

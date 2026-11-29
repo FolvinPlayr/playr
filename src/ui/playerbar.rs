@@ -266,9 +266,19 @@ fn right_side(app: &mut App, ui: &mut Ui) {
         super::mini::toggle(app);
     }
     let q_on = app.prefs.queue_open;
-    if icon_button(ui, "☰", "Queue (Ctrl+Q)", 15.0, if q_on { Some(accent.text) } else { None }).clicked() {
+    let q_resp = icon_button(ui, "☰", "Queue (Ctrl+Q)", 15.0, if q_on { Some(accent.text) } else { None });
+    if q_resp.clicked() {
         app.prefs.queue_open = !q_on;
         app.save_prefs();
+    }
+    // Songs dragged from a song list and dropped here go to the end of the queue.
+    if app.song_drag.is_some() && ui.rect_contains_pointer(q_resp.rect) {
+        ui.painter().rect_stroke(q_resp.rect.expand(2.0), 5, (2.0, accent.main), egui::StrokeKind::Inside);
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some(ids) = app.song_drag.take() {
+                app.actions.push(Action::Enqueue(ids.into_iter().map(|id| Item::Local { id }).collect()));
+            }
+        }
     }
     viz_button(app, ui);
     if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
