@@ -1,6 +1,7 @@
 //! Small drawing helpers shared by the views.
 
 use super::images::{ImgKey, Images};
+use super::skin;
 use super::theme;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Ui, Vec2};
 
@@ -78,7 +79,7 @@ pub fn stars(ui: &mut Ui, rating: f64, size: f32, interactive: bool) -> Option<u
             None => rating >= i as f64 + 0.75,
         };
         let half = hover.is_none() && !filled && rating >= i as f64 + 0.25;
-        let color = if filled || half { theme::STAR } else { Color32::from_rgb(0x3a, 0x40, 0x4d) };
+        let color = if filled || half { theme::star() } else { Color32::from_rgb(0x3a, 0x40, 0x4d) };
         painter.text(pos, Align2::CENTER_CENTER, if filled { "★" } else if half { "⯪" } else { "★" }, font.clone(), color);
     }
     if interactive && resp.clicked() {
@@ -146,9 +147,22 @@ pub fn mosaic(ui: &Ui, images: &mut Images, covers: &[i64], rect: Rect, seed: &s
     }
 }
 
+/// A filled box around `add`; with a skin, a wooden board.
+pub fn card<R>(ui: &mut Ui, fill: Color32, radius: u8, margin: i8, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    if skin::get().is_none() {
+        return egui::Frame::NONE.fill(fill).corner_radius(radius).inner_margin(margin).show(ui, add);
+    }
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = egui::Frame::NONE.inner_margin(margin + skin::pad()).show(ui, add);
+    if let Some(shape) = skin::board_shape(ui.ctx(), r.response.rect) {
+        ui.painter().set(bg, shape);
+    }
+    r
+}
+
 /// A flat icon button (a symbol, with a tooltip).
 pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, size: f32, active: Option<Color32>) -> Response {
-    let mut color = active.unwrap_or(theme::TEXT_2);
+    let mut color = active.unwrap_or(theme::text_2());
     if !ui.is_enabled() {
         color = color.gamma_multiply(0.4);
     }
@@ -157,8 +171,8 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, size: f32, active: Option
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(side.max(galley.size().x + 10.0), side), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 4, theme::HOVER);
+    if resp.hovered() && !skin::button(ui.painter(), rect, false) {
+        ui.painter().rect_filled(rect, 4, theme::hover());
     }
     paint_ink_centered(ui, galley, rect.center(), color);
     resp

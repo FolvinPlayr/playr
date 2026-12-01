@@ -190,7 +190,7 @@ fn stats_line(app: &App, rows: &[usize]) -> String {
 
 fn header(app: &mut App, ui: &mut Ui, route: &Route) {
     let accent = theme::accent(&app.settings.accent);
-    let radius = theme::radius(&app.settings.shape);
+    let radius = theme::radius();
     let all = source(app, route);
     let art = 84.0;
     // While a song from this list is playing, its cover stands in for the list's picture (only
@@ -267,20 +267,20 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kicker).size(10.5).color(theme::TEXT_3).strong());
+                ui.label(RichText::new(kicker).size(10.5).color(theme::text_3()).strong());
                 if matches!(route, Route::Playlist(_)) {
-                    widgets::pill(ui, "LIVE", theme::GOOD).on_hover_text("Updates by itself when files are added or deleted");
+                    widgets::pill(ui, "LIVE", theme::good()).on_hover_text("Updates by itself when files are added or deleted");
                 }
             });
             ui.label(RichText::new(title).size(24.0).strong());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(stats_line(app, &all)).color(theme::TEXT_2));
+                ui.label(RichText::new(stats_line(app, &all)).color(theme::text_2()));
                 if let Route::Band(key) = route {
                     if let Some(b) = app.lib.band(key) {
                         let avg = b.rating;
-                        ui.label(RichText::new("·").color(theme::TEXT_3));
+                        ui.label(RichText::new("·").color(theme::text_3()));
                         widgets::stars(ui, avg, 12.0, false);
-                        ui.label(RichText::new(format!("avg {avg:.1}")).color(theme::TEXT_3).size(12.0));
+                        ui.label(RichText::new(format!("avg {avg:.1}")).color(theme::text_3()).size(12.0));
                     }
                 }
             });
@@ -318,7 +318,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("These file names don't start with a band in capitals. Rename them like “BAND NAME song name” or set their Artist tag, and they move to their band.")
-                        .color(theme::TEXT_3)
+                        .color(theme::text_3())
                         .size(12.0),
                 );
             } else if let Some((from, into)) =
@@ -333,7 +333,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 ui.horizontal_wrapped(|ui| {
                     for f in &p.folders {
                         let name = actions::folder_name(&f.path);
-                        let color = if f.exists { theme::TEXT_2 } else { theme::BAD };
+                        let color = if f.exists { theme::text_2() } else { theme::bad() };
                         let tip = format!(
                             "{}\n{} songs{}{}",
                             f.path,
@@ -360,7 +360,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                     }
                 });
                 if !p.exists {
-                    ui.colored_label(theme::WARN, "⚠ A folder of this playlist can't be found. Was it moved or renamed?");
+                    ui.colored_label(theme::warn(), "⚠ A folder of this playlist can't be found. Was it moved or renamed?");
                 }
             }
         }
@@ -372,7 +372,7 @@ pub fn merge_notice(app: &mut App, ui: &mut Ui, from: &str, into: &str) {
     let (Some(f), Some(i)) = (app.lib.band(from), app.lib.band(into)) else { return };
     let text = format!("“{}” ({}) looks like a typo of “{}”.", f.name, plural(f.tracks.len(), "song"), i.name);
     ui.add_space(6.0);
-    egui::Frame::NONE.fill(theme::SURFACE_2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+    widgets::card(ui, theme::surface_2(), 6, 8, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("⇉").color(theme::accent(&app.settings.accent).text));
             ui.label(text);
@@ -429,7 +429,7 @@ fn toolbar(app: &mut App, ui: &mut Ui, route: &Route) {
             count += &format!("  ·  {sel} selected");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(count).color(theme::TEXT_3).size(12.0));
+            ui.label(RichText::new(count).color(theme::text_3()).size(12.0));
         });
     });
 }
@@ -440,10 +440,10 @@ fn empty_state(app: &mut App, ui: &mut Ui, route: &Route) {
         let total = source(app, route).len();
         if total > 0 {
             ui.label(RichText::new(format!("No songs match “{}”", app.songs.filter.trim())).size(16.0));
-            ui.label(RichText::new("Try another word — title, band, album and file name are searched.").color(theme::TEXT_3));
+            ui.label(RichText::new("Try another word — title, band, album and file name are searched.").color(theme::text_3()));
         } else if let Route::Playlist(id) = route {
             ui.label(RichText::new("This folder has no songs yet").size(16.0));
-            ui.label(RichText::new("Put music files into the folder and they show up here automatically.").color(theme::TEXT_3));
+            ui.label(RichText::new("Put music files into the folder and they show up here automatically.").color(theme::text_3()));
             if let Some(p) = app.lib.playlist(*id) {
                 if ui.button("📂 Open folder").clicked() {
                     app.actions.push(Action::OpenFolder(p.path.clone()));

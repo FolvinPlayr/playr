@@ -74,12 +74,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                 for (i, t) in app.toasts.list.iter().enumerate().rev() {
                     let (icon, color) = match t.kind {
-                        Kind::Info => ("ⓘ", theme::TEXT_2),
-                        Kind::Success => ("✔", theme::GOOD),
-                        Kind::Error => ("⚠", theme::BAD),
+                        Kind::Info => ("ⓘ", theme::text_2()),
+                        Kind::Success => ("✔", theme::good()),
+                        Kind::Error => ("⚠", theme::bad()),
                     };
                     let resp = egui::Frame::NONE
-                        .fill(theme::SURFACE_3)
+                        .fill(theme::surface_3())
                         .stroke((1.0, Color32::from_rgb(0x30, 0x36, 0x44)))
                         .corner_radius(8)
                         .inner_margin(egui::Margin::symmetric(12, 8))
@@ -115,7 +115,7 @@ pub fn jobs_window(app: &mut App, ctx: &egui::Context) {
         .collapsible(false)
         .show(ctx, |ui| {
             if app.jobs.is_empty() {
-                ui.label(RichText::new("Downloads and conversions show up here.").color(theme::TEXT_3));
+                ui.label(RichText::new("Downloads and conversions show up here.").color(theme::text_3()));
                 return;
             }
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -123,15 +123,15 @@ pub fn jobs_window(app: &mut App, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         let (icon, color) = match j.status.as_str() {
                             "running" => ("⟳", theme::accent(&app.settings.accent).text),
-                            "done" => ("✔", theme::GOOD),
-                            "cancelled" => ("✕", theme::TEXT_3),
-                            _ => ("⚠", theme::BAD),
+                            "done" => ("✔", theme::good()),
+                            "cancelled" => ("✕", theme::text_3()),
+                            _ => ("⚠", theme::bad()),
                         };
                         ui.label(RichText::new(icon).color(color));
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&j.title).strong());
                             if !j.message.is_empty() {
-                                ui.label(RichText::new(&j.message).size(12.0).color(theme::TEXT_3));
+                                ui.label(RichText::new(&j.message).size(12.0).color(theme::text_3()));
                             }
                             if j.status == "running" {
                                 ui.add(egui::ProgressBar::new(j.progress as f32).desired_height(4.0));

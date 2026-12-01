@@ -208,7 +208,7 @@ fn buttons(ui: &mut Ui, confirm: &str, danger: bool, enabled: bool, accent: Colo
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let fill = if danger { theme::BAD.gamma_multiply(0.85) } else { accent };
+            let fill = if danger { theme::bad().gamma_multiply(0.85) } else { accent };
             if ui.add_enabled(enabled, egui::Button::new(RichText::new(confirm).color(Color32::WHITE).strong()).fill(fill)).clicked() {
                 ok = true;
             }
@@ -221,7 +221,7 @@ fn buttons(ui: &mut Ui, confirm: &str, danger: bool, enabled: bool, accent: Colo
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) -> egui::Response {
-    ui.label(RichText::new(label).size(12.0).color(theme::TEXT_2));
+    ui.label(RichText::new(label).size(12.0).color(theme::text_2()));
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(width))
 }
 
@@ -249,12 +249,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.set_width(440.0);
                 ui.label(RichText::new(title.as_str()).size(17.0).strong());
                 ui.add_space(6.0);
-                ui.label(RichText::new(label.as_str()).size(12.0).color(theme::TEXT_2));
+                ui.label(RichText::new(label.as_str()).size(12.0).color(theme::text_2()));
                 let resp = ui
                     .horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(value).desired_width(if suffix.is_empty() { 420.0 } else { 370.0 }));
                         if !suffix.is_empty() {
-                            ui.label(RichText::new(suffix.as_str()).color(theme::TEXT_3));
+                            ui.label(RichText::new(suffix.as_str()).color(theme::text_3()));
                         }
                         r
                     })
@@ -264,7 +264,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     resp.request_focus();
                 }
                 if !hint.is_empty() {
-                    ui.label(RichText::new(hint.as_str()).size(11.5).color(theme::TEXT_3));
+                    ui.label(RichText::new(hint.as_str()).size(11.5).color(theme::text_3()));
                 }
                 let v = value.trim().to_string();
                 let (ok, cancel) = buttons(ui, confirm, false, !v.is_empty(), accent);
@@ -288,18 +288,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Convert { ids, quality, delete_original } => {
                 ui.set_width(440.0);
                 ui.label(RichText::new("Convert to MP3").size(17.0).strong());
-                ui.label(RichText::new(plural(ids.len(), "song")).color(theme::TEXT_3));
+                ui.label(RichText::new(plural(ids.len(), "song")).color(theme::text_3()));
                 ui.add_space(6.0);
-                ui.label(RichText::new("MP3 quality").size(12.0).color(theme::TEXT_2));
+                ui.label(RichText::new("MP3 quality").size(12.0).color(theme::text_2()));
                 egui::ComboBox::from_id_salt("conv-q").selected_text(quality_label(quality)).width(300.0).show_ui(ui, |ui| {
                     for q in ["v0", "320", "256", "192", "128"] {
                         ui.selectable_value(quality, q.to_string(), quality_label(q));
                     }
                 });
                 ui.checkbox(delete_original, format!("Move the originals to the {} afterwards", actions::trash_name()));
-                ui.label(RichText::new("Recommended, so the same song doesn't show up twice.").size(11.5).color(theme::TEXT_3));
+                ui.label(RichText::new("Recommended, so the same song doesn't show up twice.").size(11.5).color(theme::text_3()));
                 if !app.has_ffmpeg {
-                    ui.colored_label(theme::WARN, "Converting needs ffmpeg — see Settings → Tools.");
+                    ui.colored_label(theme::warn(), "Converting needs ffmpeg — see Settings → Tools.");
                 }
                 let (ok, cancel) = buttons(ui, "Convert", false, app.has_ffmpeg, accent);
                 if ok {
@@ -317,7 +317,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.set_width(420.0);
                 let name = app.lib.band(from).map(|b| b.name.clone()).unwrap_or_default();
                 ui.label(RichText::new(format!("Merge “{name}” into…")).size(17.0).strong());
-                ui.label(RichText::new("Its songs show up under the band you pick. Files are not renamed; undo it in Settings.").size(12.0).color(theme::TEXT_3));
+                ui.label(RichText::new("Its songs show up under the band you pick. Files are not renamed; undo it in Settings.").size(12.0).color(theme::text_3()));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Search bands…").desired_width(400.0));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -360,7 +360,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 }
                             }
                             if !any {
-                                ui.label(RichText::new("No matching folders").color(theme::TEXT_3));
+                                ui.label(RichText::new("No matching folders").color(theme::text_3()));
                             }
                         });
                     }
@@ -388,18 +388,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     widgets::image_or_placeholder(ui, &mut app.images, item.thumbnail.clone().map(ImgKey::Web), r, &item.title, 4);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&item.title).strong());
-                        ui.label(RichText::new(&item.artist).color(theme::TEXT_3));
+                        ui.label(RichText::new(&item.artist).color(theme::text_3()));
                     });
                 });
                 ui.add_space(6.0);
                 field(ui, "File name", name, "", 460.0);
-                ui.label(RichText::new("Pre-filled in your “BAND NAME song name” style.").size(11.5).color(theme::TEXT_3));
+                ui.label(RichText::new("Pre-filled in your “BAND NAME song name” style.").size(11.5).color(theme::text_3()));
                 let existing = app.lib.tracks().iter().find(|t| norm(&t.title) == norm(&item.title) && norm(&t.band) == norm(&item.artist)).map(|t| t.file_name.clone());
                 if let Some(f) = existing {
-                    ui.colored_label(theme::WARN, format!("You may already have this: {f}"));
+                    ui.colored_label(theme::warn(), format!("You may already have this: {f}"));
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new("Save to folder").size(12.0).color(theme::TEXT_2));
+                ui.label(RichText::new("Save to folder").size(12.0).color(theme::text_2()));
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("dl-folder").selected_text(actions::folder_name(folder)).width(360.0).show_ui(ui, |ui| match options {
                         None => {
@@ -423,11 +423,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.checkbox(embed, "Embed cover art");
                 if folder.is_empty() {
-                    ui.colored_label(theme::WARN, "Add a music folder first (Settings → Music folders).");
+                    ui.colored_label(theme::warn(), "Add a music folder first (Settings → Music folders).");
                 }
                 let needs_ffmpeg = format == "mp3" && !app.has_ffmpeg;
                 if needs_ffmpeg {
-                    ui.colored_label(theme::WARN, "MP3 needs ffmpeg — pick “Original” or install ffmpeg.");
+                    ui.colored_label(theme::warn(), "MP3 needs ffmpeg — pick “Original” or install ffmpeg.");
                 }
                 let (ok, cancel) = buttons(ui, "Download", false, !folder.is_empty() && !name.trim().is_empty() && !needs_ffmpeg, accent);
                 if ok {
@@ -449,7 +449,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Covers { artist, title, query, results, target, busy } => {
                 ui.set_width(560.0);
                 ui.label(RichText::new("Find a picture").size(17.0).strong());
-                ui.label(RichText::new("Search for any band, album or artwork.").size(12.0).color(theme::TEXT_3));
+                ui.label(RichText::new("Search for any band, album or artwork.").size(12.0).color(theme::text_3()));
                 let r = ui.add(egui::TextEdit::singleline(query).desired_width(540.0));
                 let search = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || results.is_none() && !*busy;
                 if search {
@@ -468,7 +468,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 let list = results.clone().unwrap_or_default();
                 if !*busy && list.is_empty() {
-                    ui.label(RichText::new("No pictures found.").color(theme::TEXT_3));
+                    ui.label(RichText::new("No pictures found.").color(theme::text_3()));
                 }
                 egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -540,7 +540,7 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
     };
     let writable = files.iter().all(|f| f.writable);
     let cover_ok = files.iter().all(|f| f.cover_writable);
-    ui.label(RichText::new("Only the fields you change are written. Everything else stays as it is.").size(11.5).color(theme::TEXT_3));
+    ui.label(RichText::new("Only the fields you change are written. Everything else stays as it is.").size(11.5).color(theme::text_3()));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         // Cover
@@ -558,10 +558,10 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
                 _ => "New cover will be saved",
             };
             if !status.is_empty() {
-                ui.label(RichText::new(status).size(11.0).color(theme::WARN));
+                ui.label(RichText::new(status).size(11.0).color(theme::warn()));
             }
             if !cover_ok {
-                ui.label(RichText::new("Cover art can be changed after converting to MP3.").size(11.0).color(theme::TEXT_3));
+                ui.label(RichText::new("Cover art can be changed after converting to MP3.").size(11.0).color(theme::text_3()));
             } else {
                 ui.horizontal(|ui| {
                     if ui.small_button("Change…").on_hover_text("Choose cover art").clicked() {
@@ -585,7 +585,7 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
         ui.vertical(|ui| {
             egui::Grid::new("tag-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 for (i, (_, label)) in FIELDS.iter().enumerate() {
-                    ui.label(RichText::new(*label).size(12.0).color(theme::TEXT_2));
+                    ui.label(RichText::new(*label).size(12.0).color(theme::text_2()));
                     let hint = if ed.original[i].is_none() { "Different in each file — leave empty to keep" } else { "" };
                     ui.add_enabled(writable, egui::TextEdit::singleline(&mut ed.values[i]).hint_text(hint).desired_width(300.0));
                     ui.end_row();
@@ -597,9 +597,9 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
     if n == 1 {
         let f = &files[0];
         ui.horizontal(|ui| {
-            ui.label(RichText::new("File name").size(12.0).color(theme::TEXT_2));
+            ui.label(RichText::new("File name").size(12.0).color(theme::text_2()));
             ui.add(egui::TextEdit::singleline(&mut ed.file_name).desired_width(340.0));
-            ui.label(RichText::new(format!(".{}", f.ext)).color(theme::TEXT_3));
+            ui.label(RichText::new(format!(".{}", f.ext)).color(theme::text_3()));
         });
         ui.horizontal(|ui| {
             if ui.small_button("Fill from file name").on_hover_text("Use the band and song name from the file name").clicked() {
@@ -623,7 +623,7 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
         ui.checkbox(&mut ed.rename_from_tags, "Rename files to match their tags");
     }
     if !writable {
-        ui.colored_label(theme::WARN, "Some of these files can't be edited (their format needs ffmpeg).");
+        ui.colored_label(theme::warn(), "Some of these files can't be edited (their format needs ffmpeg).");
     }
     let (ok, cancel) = buttons(ui, if ed.saving { "Saving…" } else { "Save" }, false, !ed.saving, accent);
     if ok {
@@ -698,19 +698,19 @@ fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: C
         widgets::image_or_placeholder(ui, &mut app.images, key, r, &t.title, 6);
         ui.vertical(|ui| {
             ui.label(RichText::new(&t.title).size(18.0).strong());
-            ui.label(RichText::new(if t.band.is_empty() { "Unknown band" } else { &t.band }).color(theme::TEXT_2));
+            ui.label(RichText::new(if t.band.is_empty() { "Unknown band" } else { &t.band }).color(theme::text_2()));
             if let Some(a) = &t.album {
-                ui.label(RichText::new(a).color(theme::TEXT_3));
+                ui.label(RichText::new(a).color(theme::text_3()));
             }
             widgets::stars(ui, t.stats.rating, 14.0, false);
-            ui.label(RichText::new(format!("Rating {:.1}{}", t.stats.rating, if t.stats.manual_rating.is_some() { " (set by you, tuned by listening)" } else { " (learned)" })).size(11.5).color(theme::TEXT_3));
+            ui.label(RichText::new(format!("Rating {:.1}{}", t.stats.rating, if t.stats.manual_rating.is_some() { " (set by you, tuned by listening)" } else { " (learned)" })).size(11.5).color(theme::text_3()));
         });
     });
     ui.add_space(8.0);
     egui::Grid::new("info-grid").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
         let s = &t.stats;
         let kv = |ui: &mut Ui, k: &str, v: String| {
-            ui.label(RichText::new(k).color(theme::TEXT_3).size(12.0));
+            ui.label(RichText::new(k).color(theme::text_3()).size(12.0));
             ui.label(v);
         };
         kv(ui, "Listened", s.listens.to_string());
@@ -730,19 +730,19 @@ fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: C
         ui.end_row();
     });
     ui.add_space(4.0);
-    ui.label(RichText::new(&t.path).size(11.0).color(theme::TEXT_3));
+    ui.label(RichText::new(&t.path).size(11.0).color(theme::text_3()));
     ui.add_space(8.0);
     ui.label(RichText::new("Recent plays").strong());
     if d.plays.is_empty() {
-        ui.label(RichText::new("No plays yet. Listen to at least 80% of the song and it counts as a play.").color(theme::TEXT_3));
+        ui.label(RichText::new("No plays yet. Listen to at least 80% of the song and it counts as a play.").color(theme::text_3()));
     }
     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
         for p in &d.plays {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(fmt_ago(p.started_at)).size(12.0).color(theme::TEXT_2));
-                let (label, color) = if p.fraction >= 0.8 { ("Listened", theme::GOOD) } else if p.outcome == "skip" { ("Skipped", theme::BAD) } else { ("Partial", theme::TEXT_3) };
+                ui.label(RichText::new(fmt_ago(p.started_at)).size(12.0).color(theme::text_2()));
+                let (label, color) = if p.fraction >= 0.8 { ("Listened", theme::good()) } else if p.outcome == "skip" { ("Skipped", theme::bad()) } else { ("Partial", theme::text_3()) };
                 let (r, _) = ui.allocate_exact_size(Vec2::new(120.0, 6.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 3, theme::SURFACE_3);
+                ui.painter().rect_filled(r, 3, theme::surface_3());
                 ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width() * p.fraction as f32, r.height())), 3, color);
                 ui.label(RichText::new(format!("{label} · {:.0}%", p.fraction * 100.0)).size(12.0).color(color));
             });

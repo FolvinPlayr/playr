@@ -1,6 +1,7 @@
 //! The play queue panel (right side): reorder by dragging, remove, jump.
 
 use super::actions::{self, plural};
+use super::skin;
 use super::theme;
 use super::widgets::{self, fmt_time};
 use super::App;
@@ -9,13 +10,16 @@ use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Vec2};
 
 const ROW: f32 = 40.0;
 
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
+/// Returns the panel's area.
+pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
+    let margin = egui::Margin::same(10 + skin::pad());
     egui::Panel::right("queue")
         .resizable(true)
         .default_size(app.prefs.queue_width)
         .size_range(240.0..=520.0)
-        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::symmetric(10, 10)))
+        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(margin))
         .show(ui, |ui| {
+            skin::panel_board(ui, margin);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Queue").size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -30,16 +34,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 });
             });
             if let Some(c) = &app.player.context {
-                ui.label(RichText::new(format!("Playing from {}", c.label)).color(theme::TEXT_3).size(12.0));
+                ui.label(RichText::new(format!("Playing from {}", c.label)).color(theme::text_3()).size(12.0));
             }
             let n = app.player.queue.len();
             if n > 0 {
                 let upcoming = app.player.index.map(|i| n.saturating_sub(i + 1)).unwrap_or(n);
-                ui.label(RichText::new(format!("{} up next", plural(upcoming, "song"))).color(theme::TEXT_3).size(12.0));
+                ui.label(RichText::new(format!("{} up next", plural(upcoming, "song"))).color(theme::text_3()).size(12.0));
                 ui.add_space(4.0);
             }
             list(app, ui);
-        });
+        })
+        .response
+        .rect
 }
 
 /// The queued songs, filling the space given: double-click to play, drag to reorder,
@@ -60,7 +66,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         let text = if over { "Drop to play" } else { "Nothing playing yet." };
-        ui.painter().text(Pos2::new(rect.center().x, rect.top() + 40.0), Align2::CENTER_CENTER, text, FontId::proportional(14.0), theme::TEXT_3);
+        ui.painter().text(Pos2::new(rect.center().x, rect.top() + 40.0), Align2::CENTER_CENTER, text, FontId::proportional(14.0), theme::text_3());
         return;
     }
     let current = app.player.index;
@@ -117,7 +123,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             if is_cur {
                 ui.painter().rect_filled(rect, 5, accent.main.gamma_multiply(0.22));
             } else if over {
-                ui.painter().rect_filled(rect, 5, theme::HOVER);
+                ui.painter().rect_filled(rect, 5, theme::hover());
             }
             if app.queue_mark == Some(q.qid) {
                 ui.painter().rect_stroke(rect.shrink(1.0), 5, (1.5, accent.main), egui::StrokeKind::Inside);
@@ -134,21 +140,21 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             widgets::image_or_placeholder(ui, &mut app.images, key, art, &title, 3);
             let text_x = art.right() + 8.0;
             let right = rect.right() - 6.0;
-            let tcol = if is_cur { accent.text } else if past { theme::TEXT_3 } else { theme::TEXT };
+            let tcol = if is_cur { accent.text } else if past { theme::text_3() } else { theme::text() };
             widgets::clipped_text(ui, Rect::from_min_max(Pos2::new(text_x, rect.top() + 3.0), Pos2::new(right - 44.0, rect.top() + 21.0)), &title, FontId::proportional(13.0), tcol);
-            widgets::clipped_text(ui, Rect::from_min_max(Pos2::new(text_x, rect.top() + 20.0), Pos2::new(right - 44.0, rect.bottom() - 3.0)), &band, FontId::proportional(11.5), theme::TEXT_3);
+            widgets::clipped_text(ui, Rect::from_min_max(Pos2::new(text_x, rect.top() + 20.0), Pos2::new(right - 44.0, rect.bottom() - 3.0)), &band, FontId::proportional(11.5), theme::text_3());
             if is_cur {
                 let icon = if app.player.status == Status::Playing { "▶" } else { "❚❚" };
                 ui.painter().text(Pos2::new(right, rect.center().y), Align2::RIGHT_CENTER, icon, FontId::proportional(12.0), accent.text);
             } else if over {
                 let x = Rect::from_center_size(Pos2::new(right - 8.0, rect.center().y), Vec2::splat(20.0));
                 let xr = ui.interact(x, ui.scope_id().with(("rm", q.qid)), Sense::click());
-                ui.painter().text(x.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(12.0), if xr.hovered() { theme::TEXT } else { theme::TEXT_3 });
+                ui.painter().text(x.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(12.0), if xr.hovered() { theme::text() } else { theme::text_3() });
                 if xr.on_hover_text("Remove from queue").clicked() {
                     remove = Some(i);
                 }
             } else {
-                ui.painter().text(Pos2::new(right, rect.center().y), Align2::RIGHT_CENTER, fmt_time(dur), FontId::proportional(11.0), theme::TEXT_3);
+                ui.painter().text(Pos2::new(right, rect.center().y), Align2::RIGHT_CENTER, fmt_time(dur), FontId::proportional(11.0), theme::text_3());
             }
             if resp.double_clicked() {
                 jump = Some(i);
@@ -158,7 +164,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             }
             if app.queue_drag == Some(i) {
                 // The song being moved stays dimmed in its old place.
-                ui.painter().rect_filled(rect, 5, theme::BG_SIDE.gamma_multiply(0.7));
+                ui.painter().rect_filled(rect, 5, theme::bg_side().gamma_multiply(0.7));
             }
             let resp = if app.queue_drag.is_some() { resp.on_hover_cursor(egui::CursorIcon::Grabbing) } else { resp };
             resp.on_hover_text("Double-click to play · drag to reorder").context_menu(|ui| {
@@ -190,10 +196,10 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                     .fixed_pos(p + Vec2::new(12.0, -14.0))
                     .interactable(false)
                     .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style()).fill(theme::SURFACE_3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                        egui::Frame::popup(ui.style()).fill(theme::surface_3()).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_max_width(260.0);
                             ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
-                            ui.add(egui::Label::new(RichText::new(band).size(11.5).color(theme::TEXT_3)).truncate());
+                            ui.add(egui::Label::new(RichText::new(band).size(11.5).color(theme::text_3())).truncate());
                         });
                     });
             }
@@ -260,11 +266,11 @@ pub fn song_drag_ghost(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(p + Vec2::new(12.0, -14.0))
         .interactable(false)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(theme::SURFACE_3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).fill(theme::surface_3()).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_max_width(260.0);
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                 if !sub.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(theme::TEXT_3)).truncate());
+                    ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(theme::text_3())).truncate());
                 }
             });
         });

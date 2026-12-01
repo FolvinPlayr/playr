@@ -171,11 +171,12 @@ fn fit_window(app: &mut App, height: f32) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    let margin = 10.0;
+    let margin = (10 + super::skin::pad()) as f32;
     let mut content_h = 0.0;
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::same(margin as i8)))
+        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(egui::Margin::same(margin as i8)))
         .show(ui, |ui| {
+            super::skin::panel_board(ui, egui::Margin::same(margin as i8));
             let top = ui.cursor().top();
             header(app, ui);
             ui.add_space(2.0);
@@ -188,7 +189,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if app.prefs.viz_open {
                 ui.add_space(6.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), VIZ_H), Sense::click());
-                ui.painter().rect_filled(rect, 6, theme::BG);
+                super::viz::backdrop(ui, rect);
                 super::viz::draw(app, ui, rect.shrink(6.0));
                 super::viz::clicks(app, resp);
             }
@@ -220,18 +221,18 @@ fn header(app: &mut App, ui: &mut Ui) {
         .rect;
     let art = Rect::from_min_size(row.left_top(), Vec2::splat(44.0));
     let text = Rect::from_min_max(Pos2::new(art.right() + 10.0, row.top()), Pos2::new(buttons.left() - 6.0, row.bottom()));
-    let radius = theme::radius(&app.settings.shape).min(5);
+    let radius = theme::radius().min(5);
     let Some(item) = app.player.current().map(|q| q.item.clone()) else {
         widgets::placeholder(ui, art, "", radius);
-        widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), "Nothing playing", FontId::proportional(14.0), theme::TEXT_2);
-        widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), "Pick a band and press shuffle", FontId::proportional(12.0), theme::TEXT_3);
+        widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), "Nothing playing", FontId::proportional(14.0), theme::text_2());
+        widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), "Pick a band and press shuffle", FontId::proportional(12.0), theme::text_3());
         return;
     };
     let (key, seed) = playerbar::current_art(app).unwrap_or_default();
     widgets::image_or_placeholder(ui, &mut app.images, key, art, &seed, radius);
     let (title, band) = actions::item_title(&app.lib, &item);
-    widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), &title, FontId::proportional(14.5), theme::TEXT);
-    widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), &band, FontId::proportional(12.5), theme::TEXT_2);
+    widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), &title, FontId::proportional(14.5), theme::text());
+    widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), &band, FontId::proportional(12.5), theme::text_2());
     ui.interact(text, ui.scope_id().with("mini-title"), Sense::hover()).on_hover_text(if band.is_empty() { title } else { format!("{title}\n{band}") });
 }
 
@@ -242,7 +243,7 @@ fn controls(app: &mut App, ui: &mut Ui) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         let open = app.prefs.mini_queue;
         let arrow = if open { "⏶" } else { "⏷" };
-        let text = RichText::new(format!("☰  Queue  {arrow}")).size(12.5).color(if open { accent.text } else { theme::TEXT_2 });
+        let text = RichText::new(format!("☰  Queue  {arrow}")).size(12.5).color(if open { accent.text } else { theme::text_2() });
         let n = app.player.queue.len();
         let upcoming = app.player.index.map(|i| n.saturating_sub(i + 1)).unwrap_or(n);
         if ui.add(egui::Button::new(text).selected(open)).on_hover_text(format!("{} up next (Ctrl+Q)", plural(upcoming, "song"))).clicked() {
@@ -284,7 +285,7 @@ fn queue(app: &mut App, ui: &mut Ui) {
             widgets::split_row(
                 ui,
                 |ui| {
-                    ui.label(RichText::new(from).size(12.0).color(theme::TEXT_3));
+                    ui.label(RichText::new(from).size(12.0).color(theme::text_3()));
                 },
                 |ui| {
                     let upcoming = app.player.index.map(|i| app.player.queue.len().saturating_sub(i + 1)).unwrap_or(0);
@@ -312,8 +313,8 @@ fn find_row(app: &mut App, ui: &mut Ui) {
             let Some(f) = &app.mini.find else { return };
             if !f.query.trim().is_empty() {
                 let (text, color) = match f.matches.len() {
-                    0 => ("no match".to_string(), theme::BAD),
-                    n => (format!("{} / {n}", f.at + 1), theme::TEXT_3),
+                    0 => ("no match".to_string(), theme::bad()),
+                    n => (format!("{} / {n}", f.at + 1), theme::text_3()),
                 };
                 ui.label(RichText::new(text).size(11.5).color(color));
             }

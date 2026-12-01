@@ -166,7 +166,7 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
             egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("YOUTUBE MUSIC").size(10.5).color(theme::TEXT_3).strong());
+                    ui.label(RichText::new("YOUTUBE MUSIC").size(10.5).color(theme::text_3()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let before = app.search.videos;
                         ui.selectable_value(&mut app.search.videos, true, "Videos");
@@ -177,20 +177,20 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                     });
                 });
                 if !app.has_ytdlp {
-                    ui.label(RichText::new("YouTube Music needs yt-dlp. Install it (or set its location in Settings).").color(theme::WARN));
+                    ui.label(RichText::new("YouTube Music needs yt-dlp. Install it (or set its location in Settings).").color(theme::warn()));
                     return;
                 }
                 if app.search.loading {
                     ui.horizontal(|ui| {
                         widgets::spinner(ui, 14.0);
-                        ui.label(RichText::new("Searching…").color(theme::TEXT_3));
+                        ui.label(RichText::new("Searching…").color(theme::text_3()));
                     });
                 }
                 if let Some(e) = &app.search.error {
-                    ui.colored_label(theme::BAD, e);
+                    ui.colored_label(theme::bad(), e);
                 }
                 if !app.search.loading && app.search.results.is_empty() && app.search.error.is_none() && !app.search.sent.is_empty() {
-                    ui.label(RichText::new("Nothing found.").color(theme::TEXT_3));
+                    ui.label(RichText::new("Nothing found.").color(theme::text_3()));
                 }
                 let results = app.search.results.clone();
                 let list_h = (results.len() as f32 * 48.0).min(460.0);
@@ -198,26 +198,26 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                     for (i, r) in results.iter().enumerate() {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::click());
                         if i == app.search.selected || resp.hovered() {
-                            ui.painter().rect_filled(rect, 5, if i == app.search.selected { theme::SURFACE_3 } else { theme::HOVER });
+                            ui.painter().rect_filled(rect, 5, if i == app.search.selected { theme::surface_3() } else { theme::hover() });
                         }
                         let art = Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::splat(40.0));
                         widgets::image_or_placeholder(ui, &mut app.images, r.thumbnail.clone().map(ImgKey::Web), art, &r.title, 4);
                         let x = art.right() + 10.0;
                         let tr = Rect::from_min_max(Pos2::new(x, rect.top() + 5.0), Pos2::new(rect.right() - 110.0, rect.top() + 24.0));
-                        widgets::clipped_text(ui, tr, &r.title, FontId::proportional(13.5), theme::TEXT);
+                        widgets::clipped_text(ui, tr, &r.title, FontId::proportional(13.5), theme::text());
                         let sub = match (&r.album, &r.extra) {
                             (Some(a), _) => format!("{} · {a}", r.artist),
                             (None, Some(e)) => format!("{} · {e}", r.artist),
                             _ => r.artist.clone(),
                         };
                         let sr = Rect::from_min_max(Pos2::new(x, rect.top() + 24.0), Pos2::new(rect.right() - 110.0, rect.bottom() - 4.0));
-                        widgets::clipped_text(ui, sr, &sub, FontId::proportional(12.0), theme::TEXT_3);
+                        widgets::clipped_text(ui, sr, &sub, FontId::proportional(12.0), theme::text_3());
                         let dr = Rect::from_min_max(Pos2::new(rect.right() - 106.0, rect.top()), Pos2::new(rect.right() - 8.0, rect.bottom()));
-                        widgets::clipped_text_right(ui, dr, r.duration_text.as_deref().unwrap_or(""), FontId::proportional(12.0), theme::TEXT_3);
+                        widgets::clipped_text_right(ui, dr, r.duration_text.as_deref().unwrap_or(""), FontId::proportional(12.0), theme::text_3());
                         if lib.has_song(&r.artist, &r.title) {
                             let pr = Rect::from_min_size(Pos2::new(rect.right() - 106.0, rect.top() + 6.0), Vec2::new(60.0, 14.0));
-                            ui.painter().rect_filled(pr, 6, theme::GOOD.gamma_multiply(0.15));
-                            ui.painter().text(pr.center(), egui::Align2::CENTER_CENTER, "IN LIBRARY", FontId::proportional(9.0), theme::GOOD);
+                            ui.painter().rect_filled(pr, 6, theme::good().gamma_multiply(0.15));
+                            ui.painter().text(pr.center(), egui::Align2::CENTER_CENTER, "IN LIBRARY", FontId::proportional(9.0), theme::good());
                         }
                         // Start resolving the stream when the pointer rests on a result.
                         if resp.hovered() {

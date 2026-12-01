@@ -2,6 +2,7 @@
 
 use super::actions::{self, Action};
 use super::images::ImgKey;
+use super::skin;
 use super::theme;
 use super::widgets::{self, fmt_time, icon_button};
 use super::{App, Route};
@@ -23,33 +24,47 @@ pub struct Bar {
 /// Each wheel notch over the volume control changes it by this much.
 const WHEEL_STEP: f32 = 0.05;
 
-pub fn show(app: &mut App, ui: &mut Ui) {
-    egui::Panel::bottom("player")
-        .exact_size(70.0)
-        .frame(egui::Frame::NONE.fill(theme::BG_SIDE).inner_margin(egui::Margin::symmetric(12, 5)))
+/// Returns the bar's area, and the stretches (left, right x) between its three parts that
+/// have nothing in their upper half.
+pub fn show(app: &mut App, ui: &mut Ui) -> (Rect, [(f32, f32); 2]) {
+    let mut gaps = [(0.0, 0.0); 2];
+    let pad = skin::pad();
+    let margin = egui::Margin::symmetric(12 + pad, 5 + pad);
+    let rect = egui::Panel::bottom("player")
+        .exact_size(70.0 + 2.0 * pad as f32)
+        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(margin))
         .show(ui, |ui| {
+            skin::panel_board(ui, margin);
             let full = ui.available_rect_before_wrap();
             let left_w = (full.width() * 0.27).clamp(200.0, 360.0);
             let right_w = 250.0;
             let left = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
             let right = Rect::from_min_max(Pos2::new(full.right() - right_w, full.top()), full.max);
             let center = Rect::from_min_max(Pos2::new(left.right() + 12.0, full.top()), Pos2::new(right.left() - 12.0, full.bottom()));
+            // The transport buttons are 5 × 34 + 10 wide, centred over the seek bar.
+            let mid = center.center().x;
+            gaps = [(center.left(), mid - 100.0), (mid + 100.0, center.right())];
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| now_playing(app, ui));
             ui.scope_builder(egui::UiBuilder::new().max_rect(center), |ui| transport(app, ui));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 right_side(app, ui)
             });
-            ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 5.0), full.right_top() + Vec2::new(12.0, -5.0)], (1.0, theme::BORDER));
-        });
+            if pad == 0 {
+                ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 5.0), full.right_top() + Vec2::new(12.0, -5.0)], (1.0, theme::border()));
+            }
+        })
+        .response
+        .rect;
+    (rect, gaps)
 }
 
 fn now_playing(app: &mut App, ui: &mut Ui) {
-    let radius = theme::radius(&app.settings.shape);
+    let radius = theme::radius();
     let Some(item) = app.player.current().map(|q| q.item.clone()) else {
         ui.horizontal_centered(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Nothing playing").color(theme::TEXT_2));
-                ui.label(RichText::new("Pick a band and press shuffle").color(theme::TEXT_3).size(12.0));
+                ui.label(RichText::new("Nothing playing").color(theme::text_2()));
+                ui.label(RichText::new("Pick a band and press shuffle").color(theme::text_3()).size(12.0));
             });
         });
         return;
@@ -66,13 +81,13 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
             ui.add_space(4.0);
             let w = ui.available_width();
             let (r, title_resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
-            widgets::clipped_text(ui, r, &title, FontId::proportional(14.0), theme::TEXT);
+            widgets::clipped_text(ui, r, &title, FontId::proportional(14.0), theme::text());
             if title_resp.clicked() {
                 show_playing(app);
             }
             ui.horizontal(|ui| {
                 if !band.is_empty() {
-                    let resp = ui.add(egui::Label::new(RichText::new(&band).color(theme::TEXT_2).size(12.5)).sense(Sense::click()).truncate());
+                    let resp = ui.add(egui::Label::new(RichText::new(&band).color(theme::text_2()).size(12.5)).sense(Sense::click()).truncate());
                     let key = crate::naming::band_key(&band);
                     if matches!(item, Item::Local { .. }) && app.lib.band(&key).is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         app.actions.push(Action::Go(Route::Band(key)));
@@ -88,7 +103,7 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     Item::Online(_) => {
-                        widgets::pill(ui, "YouTube Music", theme::BAD).on_hover_text("Streaming from YouTube Music");
+                        widgets::pill(ui, "YouTube Music", theme::bad()).on_hover_text("Streaming from YouTube Music");
                     }
                 }
             });
@@ -163,7 +178,17 @@ fn transport(app: &mut App, ui: &mut Ui) {
 pub fn play_button(app: &mut App, ui: &mut Ui) {
     let status = app.player.status;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-    ui.painter().circle_filled(rect.center(), 16.0, if resp.hovered() { Color32::WHITE } else { theme::TEXT });
+    // The symbol's colour: dark on the light button.
+    let ink = match skin::get() {
+        Some(sk) => {
+            skin::nine(ui.painter(), if resp.hovered() { &sk.slot_hover } else { &sk.slot }, rect, Color32::WHITE);
+            theme::surface()
+        }
+        None => {
+            ui.painter().circle_filled(rect.center(), 16.0, if resp.hovered() { Color32::WHITE } else { theme::text() });
+            theme::bg()
+        }
+    };
     if app.player.buffering() {
         // A slow ring instead of a busy spinner: redrawn only at the loading repaint rate.
         let t = ui.input(|i| i.time) as f32;
@@ -172,12 +197,12 @@ pub fn play_button(app: &mut App, ui: &mut Ui) {
             let ang = a + k as f32 * 0.35;
             rect.center() + Vec2::new(ang.cos(), ang.sin()) * 8.0
         }).collect();
-        ui.painter().add(egui::Shape::line(pts, (2.0, theme::BG)));
+        ui.painter().add(egui::Shape::line(pts, (2.0, ink)));
     } else {
         let playing = status == Status::Playing;
-        let galley = ui.painter().layout_no_wrap((if playing { "⏸" } else { "▶" }).into(), FontId::proportional(16.0), theme::BG);
+        let galley = ui.painter().layout_no_wrap((if playing { "⏸" } else { "▶" }).into(), FontId::proportional(16.0), ink);
         // A triangle looks centred when its middle (not its box) is: nudge ▶ right a little.
-        widgets::paint_ink_centered(ui, galley, rect.center() + Vec2::new(if playing { 0.0 } else { 1.0 }, 0.0), theme::BG);
+        widgets::paint_ink_centered(ui, galley, rect.center() + Vec2::new(if playing { 0.0 } else { 1.0 }, 0.0), ink);
     }
     if resp.on_hover_text("Play / pause (Space)").clicked() {
         app.player.toggle();
@@ -210,10 +235,21 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
         let shown =app.bar.drag.map(|f| f as f64 * dur).unwrap_or(pos);
         time_label(ui, fmt_time(shown));
         let w = (ui.available_width() - 48.0).max(60.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
+        let (hit, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
+        // With a skin the waveform sits inside the pack's slider track.
+        let sk = skin::get();
+        let rect = match &sk {
+            Some(sk) => {
+                let lit = ui.rect_contains_pointer(hit) || resp.dragged();
+                skin::nine(ui.painter(), if lit { &sk.slider_hover } else { &sk.slider }, hit, Color32::WHITE);
+                hit.shrink(2.0 * skin::texel(ui.ctx()))
+            }
+            None => hit,
+        };
         let progress = if dur > 0.0 { (shown / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let hover = resp.hover_pos().map(|p| ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
         let painter = ui.painter_at(rect);
+        let idle = if sk.is_some() { Color32::from_rgb(0xbe, 0xa9, 0x8e) } else { Color32::from_rgb(222, 226, 234) };
         let bars = app.bar.wave.as_ref().and_then(|w| w.1.as_ref());
         let n = ((rect.width() + 1.0) / 3.0).floor().max(1.0) as usize;
         for i in 0..n {
@@ -237,9 +273,9 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
             } else if hover.is_some_and(|h| mid <= h) {
                 accent.main.gamma_multiply(0.5)
             } else if bars.is_some() {
-                Color32::from_rgba_unmultiplied(222, 226, 234, 170)
+                idle.gamma_multiply(0.67)
             } else {
-                Color32::from_rgba_unmultiplied(222, 226, 234, 50)
+                idle.gamma_multiply(0.2)
             };
             painter.rect_filled(r, 0, color);
         }
@@ -267,9 +303,9 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
 
 /// A position / length next to the waveform, its digits centred on the waveform's middle.
 fn time_label(ui: &mut Ui, text: String) {
-    let galley = ui.painter().layout_no_wrap(text, FontId::monospace(11.5), theme::TEXT_3);
+    let galley = ui.painter().layout_no_wrap(text, FontId::monospace(11.5), theme::text_3());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x, 22.0), Sense::hover());
-    widgets::paint_ink_centered(ui, galley, rect.center(), theme::TEXT_3);
+    widgets::paint_ink_centered(ui, galley, rect.center(), theme::text_3());
 }
 
 fn right_side(app: &mut App, ui: &mut Ui) {
@@ -332,18 +368,24 @@ pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
         area = resp.rect;
     }
     let mut v = if muted { 0.0 } else { vol };
-    let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
-    // Natural height (interact_size): squeezing it shorter pushes it down out of line.
-    let r = ui.scope(|ui| {
-        ui.spacing_mut().slider_width = slider_w;
-        ui.add(slider)
-    }).inner;
+    let r = match skin::get() {
+        Some(sk) => skinned_slider(ui, &sk, &mut v, MAX_VOLUME, slider_w),
+        None => {
+            let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
+            // Natural height (interact_size): squeezing it shorter pushes it down out of line.
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = slider_w;
+                ui.add(slider)
+            })
+            .inner
+        }
+    };
     let r = if with_text { r } else { r.on_hover_text(format!("Volume {}%", (vol * 100.0).round())) };
     if r.changed() {
         app.player.set_volume(v);
     }
     let icon = if muted || vol == 0.0 { "🔇" } else if vol < 0.5 { "🔉" } else { "🔊" };
-    let mute = icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::WARN) } else { None });
+    let mute = icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::warn()) } else { None });
     if mute.clicked() {
         app.player.toggle_mute();
     }
@@ -377,4 +419,33 @@ pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
     } else {
         app.bar.wheel = 0.0;
     }
+}
+
+/// The pack's slider: a track with a level bar inside and a handle to drag.
+fn skinned_slider(ui: &mut Ui, sk: &skin::Skin, v: &mut f32, max: f32, w: f32) -> egui::Response {
+    let t = skin::texel(ui.ctx());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, ui.spacing().interact_size.y), Sense::click_and_drag());
+    let lit = ui.rect_contains_pointer(rect) || resp.dragged();
+    let track = Rect::from_center_size(rect.center(), Vec2::new(w, 9.0 * t));
+    let bar = track.shrink(2.0 * t);
+    if resp.dragged() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let f = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+            let nv = f * max;
+            if nv != *v {
+                *v = nv;
+                resp.mark_changed();
+            }
+        }
+    }
+    let f = (*v / max).clamp(0.0, 1.0);
+    let painter = ui.painter();
+    skin::nine(painter, if lit { &sk.slider_hover } else { &sk.slider }, track, Color32::WHITE);
+    skin::nine(painter, &sk.bar_bg, bar, Color32::WHITE);
+    let fill = Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * f, bar.bottom()));
+    skin::nine(&painter.with_clip_rect(fill.intersect(painter.clip_rect())), &sk.bar_fill, bar, Color32::WHITE);
+    let hx = bar.left() + bar.width() * f;
+    let handle = Rect::from_center_size(Pos2::new(hx, rect.center().y), Vec2::new(4.0 * t, rect.height()));
+    skin::nine(painter, if lit { &sk.handle_hover } else { &sk.handle }, handle, Color32::WHITE);
+    resp
 }

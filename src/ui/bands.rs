@@ -29,11 +29,11 @@ pub struct BandsView {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
-    let radius = theme::radius(&app.settings.shape);
+    let radius = theme::radius();
     let lib = app.lib.clone();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 14, top: 10, bottom: 0 }).show(ui, |ui| {
         ui.label(RichText::new("Bands").size(24.0).strong());
-        ui.label(RichText::new("Pick a band to shuffle just their songs — or mix a few bands together.").color(theme::TEXT_3));
+        ui.label(RichText::new("Pick a band to shuffle just their songs — or mix a few bands together.").color(theme::text_3()));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let resp = ui.add(egui::TextEdit::singleline(&mut app.bands_view.filter).hint_text("🔍 Find a band…").desired_width(220.0));
@@ -61,14 +61,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
             ui.add(egui::Slider::new(&mut app.prefs.card_size, 100.0..=260.0).show_value(false)).on_hover_text("Card size");
             let known = lib.bands.iter().filter(|b| !b.unknown).count();
-            ui.label(RichText::new(plural(known, "band")).color(theme::TEXT_3).size(12.0));
+            ui.label(RichText::new(plural(known, "band")).color(theme::text_3()).size(12.0));
         });
 
         merge_suggestions(app, ui);
 
         if app.bands_view.mixing {
             ui.add_space(4.0);
-            egui::Frame::NONE.fill(theme::SURFACE_2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            widgets::card(ui, theme::surface_2(), 6, 8, |ui| {
                 ui.horizontal(|ui| {
                     let picked: Vec<String> = app.bands_view.picked.iter().cloned().collect();
                     let songs: usize = picked.iter().filter_map(|k| lib.band(k)).map(|b| b.tracks.len()).sum();
@@ -113,7 +113,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.label(RichText::new(if lib.bands.is_empty() { "No bands yet" } else { "No band matches" }).size(16.0));
                 ui.label(
                     RichText::new(if lib.bands.is_empty() { "Bands come from file names like “ALESTORM chomp chomp.mp3”." } else { "Try a different spelling." })
-                        .color(theme::TEXT_3),
+                        .color(theme::text_3()),
                 );
             });
             return;
@@ -138,7 +138,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         // hover, which would hide the button, which gives the hover back… (blinking).
                         let over = ui.rect_contains_pointer(rect);
                         if over || picked {
-                            ui.painter().rect_filled(rect.expand(5.0), radius + 3, if picked { accent.main.gamma_multiply(0.25) } else { theme::SURFACE });
+                            ui.painter().rect_filled(rect.expand(5.0), radius + 3, if picked { accent.main.gamma_multiply(0.25) } else { theme::surface() });
                         }
                         widgets::mosaic(ui, &mut app.images, &b.covers, art, &b.key, radius);
                         if picked {
@@ -158,14 +158,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         let name_rect = egui::Rect::from_min_size(art.left_bottom() + Vec2::new(0.0, 6.0), Vec2::new(card, 18.0));
-                        widgets::clipped_text(ui, name_rect, &b.name, FontId::proportional(13.5), theme::TEXT);
+                        widgets::clipped_text(ui, name_rect, &b.name, FontId::proportional(13.5), theme::text());
                         let mut meta = plural(b.tracks.len(), "song");
                         if b.listens > 0 {
                             meta += &format!(" · {} plays", actions::fmt_num(b.listens as usize));
                         }
                         meta += &format!(" · ★ {:.1}", b.rating);
                         let meta_rect = egui::Rect::from_min_size(name_rect.left_bottom(), Vec2::new(card, 16.0));
-                        widgets::clipped_text(ui, meta_rect, &meta, FontId::proportional(11.5), theme::TEXT_3);
+                        widgets::clipped_text(ui, meta_rect, &meta, FontId::proportional(11.5), theme::text_3());
                         if resp.clicked() {
                             if app.bands_view.mixing {
                                 if !app.bands_view.picked.remove(&b.key) {
@@ -191,11 +191,11 @@ fn merge_suggestions(app: &mut App, ui: &mut Ui) {
         return;
     }
     ui.add_space(6.0);
-    egui::Frame::NONE.fill(theme::SURFACE).corner_radius(6).inner_margin(10).show(ui, |ui| {
+    widgets::card(ui, theme::surface(), 6, 10, |ui| {
         ui.label(RichText::new(format!("✨ {} that look like typos", plural(list.len(), "band name"))).strong());
         ui.label(
             RichText::new("Merging shows the songs under one band. Your files are not renamed, and you can undo it in Settings.")
-                .color(theme::TEXT_3)
+                .color(theme::text_3())
                 .size(12.0),
         );
         let shown = if app.bands_view.show_all_merges { list.len() } else { list.len().min(3) };
@@ -203,9 +203,9 @@ fn merge_suggestions(app: &mut App, ui: &mut Ui) {
             let (Some(f), Some(i)) = (app.lib.band(from), app.lib.band(into)) else { continue };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&f.name).strong());
-                ui.label(RichText::new(format!("({}) looks like", plural(f.tracks.len(), "song"))).color(theme::TEXT_3));
+                ui.label(RichText::new(format!("({}) looks like", plural(f.tracks.len(), "song"))).color(theme::text_3()));
                 ui.label(RichText::new(&i.name).strong());
-                ui.label(RichText::new(format!("({})", plural(i.tracks.len(), "song"))).color(theme::TEXT_3));
+                ui.label(RichText::new(format!("({})", plural(i.tracks.len(), "song"))).color(theme::text_3()));
                 if ui.small_button("Merge").clicked() {
                     app.actions.push(Action::MergeInto { from: from.clone(), into: into.clone() });
                 }

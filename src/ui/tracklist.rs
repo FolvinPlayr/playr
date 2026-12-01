@@ -227,7 +227,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
 
     // Header: click a name to sort, "−" to hide the column, "+" to bring it back.
     let (head, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-    ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::BORDER));
+    ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::border()));
     let mut x = head.left() + 6.0;
     let mut toggle: Option<Col> = None;
     let font = FontId::proportional(11.0);
@@ -239,7 +239,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
         if hidden {
             let b = Rect::from_center_size(Pos2::new(cell.left() + 7.0, cell.center().y), Vec2::splat(16.0));
             let resp = ui.interact(b, ui.scope_id().with(("show-col", col.key())), Sense::click());
-            let color = if resp.hovered() { accent.text } else { theme::TEXT_3 };
+            let color = if resp.hovered() { accent.text } else { theme::text_3() };
             ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), color);
             if resp.on_hover_text(format!("Show {name}")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 toggle = Some(col);
@@ -249,7 +249,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
         let key = sort_key(col);
         let active = key.is_some_and(|k| k == sort.0);
         let text = if active { format!("{} {}", col.label(), if sort.1 { "▾" } else { "▴" }) } else { col.label().to_string() };
-        let color = if active { accent.text } else { theme::TEXT_3 };
+        let color = if active { accent.text } else { theme::text_3() };
         // The "−" always sits at the right end of the column.
         let mut label_rect = col.text_rect(cell);
         if col != Col::Num {
@@ -258,7 +258,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             }
             let minus = Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0));
             let resp = ui.interact(minus, ui.scope_id().with(("hide-col", col.key())), Sense::click());
-            let color = if resp.hovered() { accent.text } else { theme::TEXT_3.gamma_multiply(0.7) };
+            let color = if resp.hovered() { accent.text } else { theme::text_3().gamma_multiply(0.7) };
             ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", FontId::proportional(14.0), color);
             if resp.on_hover_text(format!("Hide {name} to save space")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 toggle = Some(col);
@@ -347,14 +347,14 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             if selected {
                 painter.rect_filled(rect, 3, accent.main.gamma_multiply(0.28));
             } else if resp.hovered() {
-                painter.rect_filled(rect, 3, theme::HOVER);
+                painter.rect_filled(rect, 3, theme::hover());
             } else if row % 2 == 1 {
                 painter.rect_filled(rect, 0, Color32::from_white_alpha(3));
             }
             if list.cursor == Some(row) && ui.memory(|m| m.focused().is_none()) {
                 painter.rect_stroke(rect.shrink(0.5), 3, (1.0, accent.main.gamma_multiply(0.5)), egui::StrokeKind::Inside);
             }
-            let title_color = if playing { accent.text } else { theme::TEXT };
+            let title_color = if playing { accent.text } else { theme::text() };
             let font = FontId::proportional(13.0);
             let small = FontId::proportional(12.5);
             let mut x = rect.left() + 6.0;
@@ -372,7 +372,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                             let icon = if app.player.status == crate::player::Status::Playing { "▶" } else { "❚❚" };
                             ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, icon, FontId::proportional(11.0), accent.text);
                         } else {
-                            clipped_text_right(ui, r, &(row + 1).to_string(), small.clone(), theme::TEXT_3);
+                            clipped_text_right(ui, r, &(row + 1).to_string(), small.clone(), theme::text_3());
                         }
                     }
                     Col::Title => {
@@ -382,8 +382,8 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                         }
                         clipped_text(ui, r, &title, font.clone(), title_color)
                     }
-                    Col::Band => clipped_text(ui, r, &t.band, small.clone(), theme::TEXT_2),
-                    Col::Album => clipped_text(ui, r, t.album.as_deref().unwrap_or(""), small.clone(), theme::TEXT_3),
+                    Col::Band => clipped_text(ui, r, &t.band, small.clone(), theme::text_2()),
+                    Col::Album => clipped_text(ui, r, t.album.as_deref().unwrap_or(""), small.clone(), theme::text_3()),
                     Col::Rating => {
                         rating_rect = r;
                         let hover_star = pointer
@@ -396,9 +396,9 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                             };
                             let half = hover_star.is_none() && !filled && t.stats.rating >= s as f64 + 0.25;
                             let c = if filled {
-                                theme::STAR
+                                theme::star()
                             } else if half {
-                                theme::STAR.gamma_multiply(0.55)
+                                theme::star().gamma_multiply(0.55)
                             } else {
                                 Color32::from_rgb(0x34, 0x3a, 0x46)
                             };
@@ -408,9 +408,9 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                     }
                     Col::Plays => {
                         let s = if t.stats.listens > 0 { t.stats.listens.to_string() } else { "–".into() };
-                        clipped_text_right(ui, r, &s, small.clone(), theme::TEXT_3)
+                        clipped_text_right(ui, r, &s, small.clone(), theme::text_3())
                     }
-                    Col::Time => clipped_text_right(ui, r, &fmt_time(t.duration), small.clone(), theme::TEXT_3),
+                    Col::Time => clipped_text_right(ui, r, &fmt_time(t.duration), small.clone(), theme::text_3()),
                 }
             }
 

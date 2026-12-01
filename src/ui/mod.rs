@@ -13,6 +13,7 @@ mod queue;
 mod search;
 mod settings_view;
 mod sidebar;
+mod skin;
 mod songs;
 mod stats_view;
 mod theme;
@@ -168,7 +169,7 @@ impl App {
         );
         theme::install_fonts(&ctx, need_cjk);
         let settings = core.settings.read().clone();
-        theme::apply(&ctx, &settings.accent, &settings.shape);
+        theme::apply(&ctx, &settings.accent, &settings.skin);
         ctx.set_zoom_factor(settings.ui_zoom.clamp(0.6, 2.5) as f32);
 
         let lib = Arc::new(Library::new(snap));
@@ -229,7 +230,7 @@ impl App {
             has_ffmpeg: tools.ffmpeg.is_some(),
             title: String::new(),
             prefs_dirty: false,
-            applied_style: (settings.accent.clone(), settings.shape.clone(), settings.ui_zoom),
+            applied_style: (settings.accent.clone(), settings.skin.clone(), settings.ui_zoom),
         };
         app.go(route);
         app.back_stack.clear();
@@ -311,9 +312,9 @@ impl App {
     }
 
     pub fn set_settings(&mut self, s: Settings) {
-        let style = (s.accent.clone(), s.shape.clone(), s.ui_zoom);
+        let style = (s.accent.clone(), s.skin.clone(), s.ui_zoom);
         if style != self.applied_style {
-            theme::apply(&self.ctx, &s.accent, &s.shape);
+            theme::apply(&self.ctx, &s.accent, &s.skin);
             self.ctx.set_zoom_factor(s.ui_zoom.clamp(0.6, 2.5) as f32);
             self.applied_style = style;
         }
@@ -462,13 +463,13 @@ impl eframe::App for App {
         if self.prefs.mini {
             mini::show(self, ui);
         } else {
-            playerbar::show(self, ui);
-            sidebar::show(self, ui);
+            let (bar, bar_gaps) = playerbar::show(self, ui);
+            let mut panels = skin::Frame { bar: Some(bar), bar_gaps, sidebar: Some(sidebar::show(self, ui)), queue: None };
             if self.prefs.queue_open {
-                queue::show(self, ui);
+                panels.queue = Some(queue::show(self, ui));
             }
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(theme::BG))
+                .frame(egui::Frame::NONE.fill(theme::bg()))
                 .show(ui, |ui| {
                     search::top_bar(self, ui);
                     match self.route.clone() {
@@ -478,6 +479,7 @@ impl eframe::App for App {
                         Route::Settings => settings_view::show(self, ui),
                     }
                 });
+            skin::decorate(ui, panels);
             search::results_popup(self, &ctx);
             queue::song_drag_ghost(self, &ctx);
         }

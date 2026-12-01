@@ -155,7 +155,7 @@ pub fn track_menu(app: &mut App, ui: &mut Ui, ids: &[i64], list: Option<(&[i64],
         ui.horizontal(|ui| {
             for v in 1..=5 {
                 let on = manual.is_some_and(|m| m >= v as f64);
-                let star = egui::RichText::new(if on { "★" } else { "☆" }).size(18.0).color(super::theme::STAR);
+                let star = egui::RichText::new(if on { "★" } else { "☆" }).size(18.0).color(super::theme::star());
                 if ui.add(egui::Button::new(star).frame(false)).on_hover_text(format!("{v} star{}", if v > 1 { "s" } else { "" })).clicked() {
                     app.actions.push(Action::Rate { ids: ids.to_vec(), rating: Some(v as f64) });
                     ui.close();
@@ -189,7 +189,7 @@ pub fn track_menu(app: &mut App, ui: &mut Ui, ids: &[i64], list: Option<(&[i64],
         app.actions.push(Action::ResetStats(ids.to_vec()));
         ui.close();
     }
-    let del = egui::RichText::new(label("🗑  Delete file", format!("🗑  Delete {n} files"))).color(super::theme::BAD);
+    let del = egui::RichText::new(label("🗑  Delete file", format!("🗑  Delete {n} files"))).color(super::theme::bad());
     if ui.button(del).clicked() {
         app.actions.push(Action::Delete(ids.to_vec()));
         ui.close();
@@ -343,7 +343,7 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
     }
     ui.separator();
     if ui
-        .button(egui::RichText::new("✕  Remove playlist").color(super::theme::BAD))
+        .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
         .on_hover_text("The folders and their files are not touched")
         .clicked()
     {

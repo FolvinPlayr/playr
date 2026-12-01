@@ -3,7 +3,8 @@
 use super::actions::{self, Action};
 use super::keys;
 use super::theme;
-use super::widgets::split_row;
+use super::skin;
+use super::widgets::{self, split_row};
 use super::{App, Route};
 use crate::api;
 use crate::tools::ToolStatus;
@@ -33,11 +34,11 @@ fn check_tools(app: &mut App) {
 }
 
 fn section(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE.fill(theme::SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+    widgets::card(ui, theme::surface(), 8, 14, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title).size(15.0).strong());
         if !sub.is_empty() {
-            ui.label(RichText::new(sub).size(12.0).color(theme::TEXT_3));
+            ui.label(RichText::new(sub).size(12.0).color(theme::text_3()));
         }
         ui.add_space(8.0);
         add(ui);
@@ -49,7 +50,7 @@ fn row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     let text = |ui: &mut Ui| {
         ui.label(label);
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_3));
+            ui.label(RichText::new(hint).size(11.5).color(theme::text_3()));
         }
     };
     if ui.available_width() < 560.0 {
@@ -81,7 +82,22 @@ fn choice(app: &mut App, ui: &mut Ui, id: &str, key: &str, current: &str, option
 
 fn toggle(app: &mut App, ui: &mut Ui, key: &str, value: bool) {
     let mut v = value;
-    if ui.checkbox(&mut v, "").changed() {
+    let changed = match skin::get() {
+        Some(sk) => {
+            // The pack's checkbox, at one texel per pixel-ish (it's 20 texels wide).
+            let t = skin::texel_n(ui.ctx(), 1.0);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0 * t, 20.0 * t), egui::Sense::click());
+            let hovered = ui.rect_contains_pointer(rect);
+            let sprite = &sk.checkbox[usize::from(v) * 2 + usize::from(hovered)];
+            skin::stamp(ui.painter(), sprite, rect.min, t, false);
+            if resp.clicked() {
+                v = !v;
+            }
+            resp.clicked()
+        }
+        None => ui.checkbox(&mut v, "").changed(),
+    };
+    if changed {
         app.update_settings(json!({ key: v }));
     }
 }
@@ -92,12 +108,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("settings").show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 10, bottom: 18 }).show(ui, |ui| {
             ui.label(RichText::new("Settings").size(24.0).strong());
-            ui.label(RichText::new("Everything is saved as soon as you change it.").color(theme::TEXT_3));
+            ui.label(RichText::new("Everything is saved as soon as you change it.").color(theme::text_3()));
             ui.add_space(12.0);
 
             section(ui, "Music folders", "Playr scans these folders (and their sub-folders) for music.", |ui| {
                 if s.library_folders.is_empty() {
-                    ui.label(RichText::new("No folders yet.").color(theme::TEXT_3));
+                    ui.label(RichText::new("No folders yet.").color(theme::text_3()));
                 }
                 for f in &s.library_folders {
                     split_row(
@@ -131,7 +147,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             section(ui, "Folder playlists", "A folder playlist shows exactly what's in its folders — add or delete files and it updates by itself.", |ui| {
                 let lib = app.lib.clone();
                 if lib.snap.playlists.is_empty() {
-                    ui.label(RichText::new("No folder playlists yet.").color(theme::TEXT_3));
+                    ui.label(RichText::new("No folder playlists yet.").color(theme::text_3()));
                 }
                 for p in &lib.snap.playlists {
                     split_row(
@@ -139,7 +155,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         |ui| {
                             ui.label(RichText::new(&p.name).strong());
                             let n = format!("{} · {}", actions::plural(p.track_ids.len(), "song"), actions::plural(p.folders.len(), "folder"));
-                            ui.label(RichText::new(n).color(theme::TEXT_3).size(12.0));
+                            ui.label(RichText::new(n).color(theme::text_3()).size(12.0));
                         },
                         |ui| {
                             if ui.small_button("Remove").on_hover_text("Remove the playlist (folders and files stay)").clicked() {
@@ -177,30 +193,42 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.label(
                     RichText::new("How ratings work: every song starts at 3★. Listening to 80% or more raises it, skipping early lowers it. Setting stars yourself gives a starting point that your listening keeps fine-tuning.")
                         .size(12.0)
-                        .color(theme::TEXT_3),
+                        .color(theme::text_3()),
                 );
             });
 
             section(ui, "Appearance", "", |ui| {
-                row(ui, "Accent colour", "", |ui| {
-                    for (id, label) in theme::ACCENTS {
-                        let c = theme::accent(id).main;
-                        let sel = s.accent == id;
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                        ui.painter().circle_filled(r.center(), 10.0, c);
-                        if sel {
-                            ui.painter().circle_stroke(r.center(), 12.0, (2.0, theme::TEXT));
-                        }
-                        if resp.on_hover_text(label).clicked() {
-                            app.update_settings(json!({ "accent": id }));
+                let family = theme::skin_family(&s.skin);
+                row(ui, "Skin", "The whole look of the player.", |ui| {
+                    for (id, name, about) in theme::SKINS {
+                        if ui.selectable_label(family == id, name).on_hover_text(about).clicked() && family != id {
+                            app.update_settings(json!({ "skin": id }));
                         }
                     }
                 });
-                row(ui, "Corners", "How round buttons, cards and panels are.", |ui| {
-                    for (id, label) in [("rounded", "Rounded"), ("soft", "Soft"), ("sharp", "Sharp"), ("square", "Square")] {
-                        if ui.selectable_label(s.shape == id, label).clicked() {
-                            app.update_settings(json!({ "shape": id }));
+                row(ui, "Accent colour", "", |ui| {
+                    // A skin with its own colours offers those (Bog: Winter, Fall…) instead of the accents.
+                    let variants = theme::skin_variants(family);
+                    let swatches: Vec<(&str, &str, Color32, bool)> = if variants.is_empty() {
+                        theme::ACCENTS.iter().map(|(id, label)| (*id, *label, theme::accent_named(id).main, s.accent == *id)).collect()
+                    } else {
+                        variants.iter().map(|(id, label, c)| (*id, *label, *c, s.skin == *id)).collect()
+                    };
+                    let mut picked = None;
+                    for (id, label, c, sel) in swatches {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 10.0, c);
+                        if sel {
+                            ui.painter().circle_stroke(r.center(), 12.0, (2.0, theme::text()));
+                            picked = Some(label);
                         }
+                        if resp.on_hover_text(label).clicked() {
+                            let key = if variants.is_empty() { "accent" } else { "skin" };
+                            app.update_settings(json!({ key: id }));
+                        }
+                    }
+                    if let Some(label) = picked {
+                        ui.label(RichText::new(label).color(theme::text_3()));
                     }
                 });
                 row(ui, "Interface size", "Ctrl + / Ctrl − / Ctrl 0", |ui| {
@@ -252,12 +280,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     ui.label(RichText::new(&t.name).strong());
                                     match &t.path {
                                         Some(p) => {
-                                            ui.label(RichText::new("✔").color(theme::GOOD));
-                                            ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::TEXT_2));
-                                            ui.label(RichText::new(p).color(theme::TEXT_3).size(11.5)).on_hover_text(p);
+                                            ui.label(RichText::new("✔").color(theme::good()));
+                                            ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::text_2()));
+                                            ui.label(RichText::new(p).color(theme::text_3()).size(11.5)).on_hover_text(p);
                                         }
                                         None => {
-                                            ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::WARN))
+                                            ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::warn()))
                                                 .on_hover_text(&t.install_hint);
                                         }
                                     }
@@ -293,20 +321,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 });
                 if let Some(out) = &app.settings_view.ytdlp_update {
-                    ui.add(egui::Label::new(RichText::new(out).monospace().size(11.5).color(theme::TEXT_3)).wrap());
+                    ui.add(egui::Label::new(RichText::new(out).monospace().size(11.5).color(theme::text_3())).wrap());
                 }
             });
 
             section(ui, "Merged bands", "Band names you told Playr to treat as another band.", |ui| {
                 let aliases = app.lib.snap.aliases.clone();
                 if aliases.is_empty() {
-                    ui.label(RichText::new("None. Merge typo variants from the Bands page.").color(theme::TEXT_3));
+                    ui.label(RichText::new("None. Merge typo variants from the Bands page.").color(theme::text_3()));
                 }
                 for a in aliases {
                     split_row(
                         ui,
                         |ui| {
-                            ui.label(RichText::new(&a.alias_key).color(theme::TEXT_2));
+                            ui.label(RichText::new(&a.alias_key).color(theme::text_2()));
                             ui.label("→");
                             ui.label(RichText::new(&a.target_name).strong());
                         },
@@ -321,7 +349,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
             section(ui, "Keyboard shortcuts", "Click a shortcut, then press the new keys. Right-click to remove one.", |ui| shortcuts(app, ui));
 
-            ui.label(RichText::new(format!("Playr {} · data in {}", env!("CARGO_PKG_VERSION"), crate::util::path_str(&app.core.data_dir))).size(11.5).color(theme::TEXT_3));
+            ui.label(RichText::new(format!("Playr {} · data in {}", env!("CARGO_PKG_VERSION"), crate::util::path_str(&app.core.data_dir))).size(11.5).color(theme::text_3()));
         });
     });
 }

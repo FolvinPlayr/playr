@@ -29,8 +29,8 @@ pub struct Settings {
     pub delete_original_after_convert: bool,
     /// Custom keyboard shortcuts: action id → key combos (empty = defaults).
     pub keybinds: std::collections::HashMap<String, Vec<String>>,
-    /// Corner style of the interface: "rounded" | "soft" | "sharp" | "square".
-    pub shape: String,
+    /// Look of the interface: "default", or "bog" / "bog_winter" / "bog_fall".
+    pub skin: String,
     /// Interface zoom factor.
     pub ui_zoom: f64,
 }
@@ -51,7 +51,7 @@ impl Default for Settings {
             ffmpeg_path: None,
             delete_original_after_convert: true,
             keybinds: Default::default(),
-            shape: "rounded".into(),
+            skin: "default".into(),
             ui_zoom: 1.0,
         }
     }
