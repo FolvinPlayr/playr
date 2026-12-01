@@ -130,8 +130,8 @@ pub fn suggest(artist: &str, title: &str) -> Vec<CoverSuggestion> {
     out
 }
 
-/// Downloads a suggested picture into the cache and returns the local file path.
-pub fn fetch_cover(core: &Core, url: &str) -> Result<PathBuf> {
+/// Downloads a picture (https only).
+pub fn download_image(url: &str) -> Result<Vec<u8>> {
     if !url.starts_with("https://") {
         bail!("only https images can be used");
     }
@@ -139,7 +139,12 @@ pub fn fetch_cover(core: &Core, url: &str) -> Result<PathBuf> {
     if !resp.status().is_success() {
         bail!("couldn't download the picture (HTTP {})", resp.status().as_u16());
     }
-    let bytes = resp.body_mut().with_config().limit(20 * 1024 * 1024).read_to_vec()?;
+    Ok(resp.body_mut().with_config().limit(20 * 1024 * 1024).read_to_vec()?)
+}
+
+/// Downloads a suggested picture into the cache and returns the local file path.
+pub fn fetch_cover(core: &Core, url: &str) -> Result<PathBuf> {
+    let bytes = download_image(url)?;
     let jpeg = tags::to_cover_jpeg(&bytes, 1200, false)?;
     let dir = core.cache_dir.join("covers");
     std::fs::create_dir_all(&dir)?;

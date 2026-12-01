@@ -591,3 +591,49 @@ pub fn fetch_cover(core: &Arc<Core>, url: String) -> Res<String> {
     let core = core.clone();
     blocking(move || crate::extras::fetch_cover(&core, &url).map(|p| util::path_str(&p)))
 }
+
+/// Song details confirmed by at least two online services.
+pub fn lookup_tags(artist: String, title: String, duration: Option<f64>) -> Res<crate::lookup::OnlineTags> {
+    Ok(crate::lookup::lookup(&artist, &title, duration))
+}
+
+pub struct TrackLookup {
+    /// Current tags.
+    pub info: tags::FileInfo,
+    pub cover_writable: bool,
+    pub found: crate::lookup::OnlineTags,
+}
+
+/// Reads a song's tags and looks it up online by its band and title.
+pub fn lookup_track(core: &Arc<Core>, id: i64) -> Res<TrackLookup> {
+    let core = core.clone();
+    blocking(move || {
+        let track = {
+            let snap = core.snapshot();
+            snap.index.get(&id).map(|&i| snap.tracks[i].clone()).context("song not found")?
+        };
+        let ffprobe = core.tools.read().ffprobe.clone();
+        let info = tags::read_info(Path::new(&track.path), ffprobe.as_deref());
+        let artist = if track.band.is_empty() { track.tag_artist.clone().unwrap_or_default() } else { track.band.clone() };
+        let duration = Some(track.duration).filter(|d| *d > 1.0);
+        let found = crate::lookup::lookup(&artist, &track.title, duration);
+        Ok(TrackLookup { info, cover_writable: tags::lofty_writable(&track.ext), found })
+    })
+}
+
+pub fn write_tags_each(core: &Arc<Core>, items: Vec<fileops::TagItem>) -> Res<BatchResult> {
+    let core = core.clone();
+    blocking(move || {
+        if items.len() > 8 {
+            let job = core.jobs.start("tags", &format!("Saving tags of {} songs", items.len()));
+            let result = fileops::write_tags_each(&core, &items, Some(&job));
+            match &result {
+                Ok(r) => core.jobs.done(&job, format!("Updated {} songs", r.done), None),
+                Err(e) => core.jobs.fail(&job, format!("{e:#}")),
+            }
+            result
+        } else {
+            fileops::write_tags_each(&core, &items, None)
+        }
+    })
+}

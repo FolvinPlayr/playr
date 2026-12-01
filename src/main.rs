@@ -12,6 +12,7 @@ mod fileops;
 mod history;
 mod jobs;
 mod library;
+mod lookup;
 mod model;
 mod naming;
 mod player;

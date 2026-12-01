@@ -23,6 +23,7 @@ pub enum Action {
     ResetStats(Vec<i64>),
     Delete(Vec<i64>),
     EditTags(Vec<i64>),
+    FillOnline(Vec<i64>),
     Rename(i64),
     Convert(Vec<i64>),
     Move { ids: Vec<i64>, dest: Option<String>, copy: bool },
@@ -136,6 +137,14 @@ pub fn track_menu(app: &mut App, ui: &mut Ui, ids: &[i64], list: Option<(&[i64],
     ui.separator();
     if ui.button(label("✎  Edit tags…", format!("✎  Edit tags of {n} songs…"))).clicked() {
         app.actions.push(Action::EditTags(ids.to_vec()));
+        ui.close();
+    }
+    if ui
+        .button(label("🌐  Fill tags online…", format!("🌐  Fill tags of {n} songs online…")))
+        .on_hover_text("Look up album, year, track number and genre, and review the changes before saving")
+        .clicked()
+    {
+        app.actions.push(Action::FillOnline(ids.to_vec()));
         ui.close();
     }
     if let Some(t) = single {
@@ -269,7 +278,11 @@ pub fn band_menu(app: &mut App, ui: &mut Ui, key: &str) {
         ui.close();
     }
     if ui.button(format!("✎  Edit tags of all {} songs…", ids.len())).clicked() {
-        app.actions.push(Action::EditTags(ids));
+        app.actions.push(Action::EditTags(ids.clone()));
+        ui.close();
+    }
+    if ui.button(format!("🌐  Fill tags of all {} songs online…", ids.len())).clicked() {
+        app.actions.push(Action::FillOnline(ids));
         ui.close();
     }
 }
@@ -407,6 +420,7 @@ pub fn apply(app: &mut App, action: Action) {
             app.dialogs.push(Dialog::confirm(title, msg, format!("Move to {}", trash_name()), true, Action::DeleteNow(ids)));
         }
         Action::EditTags(ids) => super::dialogs::open_tags(app, ids),
+        Action::FillOnline(ids) => super::dialogs::open_fill_online(app, ids),
         Action::Rename(id) => {
             if let Some(t) = app.lib.track(id) {
                 let stem = crate::library::file_stem(&t.file_name).to_string();

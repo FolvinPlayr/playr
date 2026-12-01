@@ -162,6 +162,60 @@ pub fn write_tags_batch(core: &Core, req: &TagWriteRequest, job: Option<&JobHand
     Ok(result)
 }
 
+/// One song's own tag changes, for `write_tags_each`.
+#[derive(Debug, Clone)]
+pub struct TagItem {
+    pub id: i64,
+    pub edit: tags::TagEdit,
+    /// Picture to download and embed as the cover.
+    pub cover_url: Option<String>,
+}
+
+/// Writes different tags to each song (e.g. details looked up online).
+pub fn write_tags_each(core: &Core, items: &[TagItem], job: Option<&JobHandle>) -> Result<BatchResult> {
+    let ffmpeg = core.tools.read().ffmpeg.clone();
+    let mut result = BatchResult::default();
+    let total = items.len().max(1);
+    for (n, item) in items.iter().enumerate() {
+        if let Some(j) = job {
+            if j.cancelled() {
+                break;
+            }
+            core.jobs.progress(j, n as f64 / total as f64, format!("{} of {}", n + 1, total));
+        }
+        let snap = core.snapshot();
+        let track = snap.index.get(&item.id).map(|&i| snap.tracks[i].clone());
+        drop(snap);
+        let Some(track) = track else {
+            result.errors.push(format!("Song #{} is no longer in the library", item.id));
+            continue;
+        };
+        // Download before taking the lock, so the library isn't held up by the network.
+        let cover = match &item.cover_url {
+            Some(url) => match crate::extras::download_image(url).and_then(|b| tags::to_cover_jpeg(&b, 1000, false)) {
+                Ok(jpeg) => tags::CoverEdit::Set(jpeg),
+                Err(e) => {
+                    result.errors.push(format!("{}: cover — {e:#}", track.file_name));
+                    tags::CoverEdit::Keep
+                }
+            },
+            None => tags::CoverEdit::Keep,
+        };
+        let _g = core.scan_lock.lock();
+        let path = PathBuf::from(&track.path);
+        if let Err(e) = tags::write_tags(&path, &item.edit, &cover, ffmpeg.as_deref()) {
+            result.errors.push(format!("{}: {e:#}", track.file_name));
+            continue;
+        }
+        if let Err(e) = library::reread_file(core, item.id, &path) {
+            result.errors.push(format!("{}: {e:#}", track.file_name));
+        }
+        result.done += 1;
+    }
+    library::refresh(core)?;
+    Ok(result)
+}
+
 pub fn move_tracks(core: &Core, ids: &[i64], dest: &Path, copy: bool) -> Result<BatchResult> {
     if !dest.is_dir() {
         bail!("That folder doesn't exist.");

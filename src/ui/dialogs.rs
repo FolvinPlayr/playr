@@ -1,5 +1,5 @@
 //! Modal dialogs: confirm, prompt, tag editor, convert, download, song info, merge band,
-//! folder picker and online cover picker.
+//! folder picker, online cover picker and online tag lookup.
 
 use super::actions::{self, plural, Action};
 use super::images::ImgKey;
@@ -8,11 +8,12 @@ use super::widgets::{self, fmt_ago, fmt_time};
 use super::App;
 use crate::api::{self, FolderOption, TagsOut, TrackDetails};
 use crate::extras::CoverSuggestion;
-use crate::fileops::TagWriteRequest;
+use crate::fileops::{TagItem, TagWriteRequest};
+use crate::lookup::OnlineTags;
 use crate::model::norm;
 use crate::player::OnlineItem;
 use crate::settings::Settings;
-use crate::tags::TagEdit;
+use crate::tags::{FileInfo, TagEdit};
 use egui::{Color32, RichText, Ui, Vec2};
 
 pub enum PromptKind {
@@ -50,6 +51,33 @@ pub struct TagEditor {
     fill_from_names: bool,
     rename_from_tags: bool,
     saving: bool,
+    /// "Fill from online": running, its outcome, and which services confirmed each field.
+    online_busy: bool,
+    online_note: Option<(String, bool)>,
+    online_sources: Vec<Option<String>>,
+}
+
+/// "Fill tags online" for a batch of songs: each one is looked up in turn, then the user picks
+/// which to save.
+pub struct FillOnline {
+    token: u64,
+    rows: Vec<FillRow>,
+    overwrite: bool,
+    add_covers: bool,
+}
+
+struct FillRow {
+    id: i64,
+    name: String,
+    state: RowState,
+    selected: bool,
+}
+
+enum RowState {
+    Waiting,
+    Searching,
+    Found(Box<api::TrackLookup>),
+    Failed(String),
 }
 
 pub enum Dialog {
@@ -61,7 +89,8 @@ pub enum Dialog {
     Merge { from: String, filter: String },
     Folders { ids: Vec<i64>, copy: bool, options: Option<Vec<FolderOption>>, filter: String },
     Download { item: OnlineItem, name: String, folder: String, format: String, embed: bool, options: Option<Vec<FolderOption>> },
-    Covers { artist: String, title: String, query: String, results: Option<Vec<CoverSuggestion>>, target: CoverTarget, busy: bool },
+    Covers { artist: String, title: String, query: String, results: Option<Vec<CoverSuggestion>>, target: CoverTarget, busy: bool, focused: bool },
+    FillOnline(Box<FillOnline>),
 }
 
 impl Dialog {
@@ -83,7 +112,7 @@ impl Dialog {
 
     pub fn cover_picker(artist: String, title: String, target: CoverTarget) -> Dialog {
         let query = if title.is_empty() { artist.clone() } else { format!("{artist} {title}") };
-        Dialog::Covers { artist, title, query, results: None, target, busy: false }
+        Dialog::Covers { artist, title, query, results: None, target, busy: false, focused: false }
     }
 }
 
@@ -113,24 +142,14 @@ pub fn open_tags(app: &mut App, ids: Vec<i64>) {
         fill_from_names: false,
         rename_from_tags: false,
         saving: false,
+        online_busy: false,
+        online_note: None,
+        online_sources: vec![None; FIELDS.len()],
     };
     app.dialogs.push(Dialog::Tags(Box::new(ed)));
     app.run(move |core| api::read_tags(core, ids), |app, files| {
-        if let Some(Dialog::Tags(ed)) = app.dialogs.stack.iter_mut().find(|d| matches!(d, Dialog::Tags(_))) {
-            let get = |f: &TagsOut, k: &str| -> String {
-                let i = &f.info;
-                match k {
-                    "title" => i.title.clone(),
-                    "artist" => i.artist.clone(),
-                    "album" => i.album.clone(),
-                    "albumArtist" => i.album_artist.clone(),
-                    "genre" => i.genre.clone(),
-                    "year" => i.year.map(|y| y.to_string()),
-                    "track" => i.track.map(|t| t.to_string()),
-                    _ => i.comment.clone(),
-                }
-                .unwrap_or_default()
-            };
+        if let Some(ed) = tag_editor_mut(app) {
+            let get = |f: &TagsOut, k: &str| info_value(&f.info, k);
             for (n, (k, _)) in FIELDS.iter().enumerate() {
                 let first = files.first().map(|f| get(f, k)).unwrap_or_default();
                 let same = files.iter().all(|f| get(f, k) == first);
@@ -143,6 +162,200 @@ pub fn open_tags(app: &mut App, ids: Vec<i64>) {
             ed.files = Some(files);
         }
     });
+}
+
+/// A tag field's current value, by its key in FIELDS.
+fn info_value(i: &FileInfo, key: &str) -> String {
+    match key {
+        "title" => i.title.clone(),
+        "artist" => i.artist.clone(),
+        "album" => i.album.clone(),
+        "albumArtist" => i.album_artist.clone(),
+        "genre" => i.genre.clone(),
+        "year" => i.year.map(|y| y.to_string()),
+        "track" => i.track.map(|t| t.to_string()),
+        _ => i.comment.clone(),
+    }
+    .unwrap_or_default()
+}
+
+fn tag_editor_mut(app: &mut App) -> Option<&mut TagEditor> {
+    app.dialogs.stack.iter_mut().find_map(|d| match d {
+        Dialog::Tags(ed) => Some(&mut **ed),
+        _ => None,
+    })
+}
+
+pub fn open_fill_online(app: &mut App, ids: Vec<i64>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rows = ids
+        .iter()
+        .map(|&id| FillRow {
+            id,
+            name: app.lib.track(id).map(|t| crate::library::file_stem(&t.file_name).to_string()).unwrap_or_else(|| "Missing song".into()),
+            state: RowState::Waiting,
+            selected: true,
+        })
+        .collect();
+    app.dialogs.push(Dialog::FillOnline(Box::new(FillOnline { token, rows, overwrite: false, add_covers: true })));
+    fill_next(app, token);
+}
+
+fn fill_dialog(app: &mut App, token: u64) -> Option<&mut FillOnline> {
+    app.dialogs.stack.iter_mut().find_map(|d| match d {
+        Dialog::FillOnline(f) if f.token == token => Some(&mut **f),
+        _ => None,
+    })
+}
+
+/// Looks up the next waiting song. One at a time: the services limit how often they may be
+/// asked. Closing the dialog ends the chain.
+fn fill_next(app: &mut App, token: u64) {
+    let Some(f) = fill_dialog(app, token) else { return };
+    let Some(row) = f.rows.iter_mut().find(|r| matches!(r.state, RowState::Waiting)) else { return };
+    row.state = RowState::Searching;
+    let id = row.id;
+    app.spawn_core(move |core| api::lookup_track(core, id), move |app, r| {
+        let Some(f) = fill_dialog(app, token) else { return };
+        if let Some(row) = f.rows.iter_mut().find(|r| r.id == id) {
+            row.state = match r {
+                Ok(l) => RowState::Found(Box::new(l)),
+                Err(e) => RowState::Failed(e),
+            };
+        }
+        fill_next(app, token);
+    });
+}
+
+/// What saving would change in one song: (field index, old value, new value, sources).
+fn planned_changes(l: &api::TrackLookup, overwrite: bool) -> Vec<(usize, String, &str, String)> {
+    let mut out = Vec::new();
+    for (i, (k, _)) in FIELDS.iter().enumerate() {
+        let Some(found) = l.found.field(k) else { continue };
+        let old = info_value(&l.info, k);
+        let old_t = old.trim();
+        if old_t == found.value || (!old_t.is_empty() && !overwrite) {
+            continue;
+        }
+        out.push((i, old, found.value.as_str(), found.sources_text()));
+    }
+    out
+}
+
+fn planned_cover(l: &api::TrackLookup, add_covers: bool) -> Option<&str> {
+    if add_covers && l.cover_writable && !l.info.has_cover {
+        l.found.cover.as_deref()
+    } else {
+        None
+    }
+}
+
+fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) -> bool {
+    ui.set_width(620.0);
+    let n = f.rows.len();
+    ui.label(RichText::new(if n == 1 { "Fill tags online".to_string() } else { format!("Fill tags of {n} songs online") }).size(17.0).strong());
+    ui.label(
+        RichText::new("Each song is looked up on MusicBrainz, Apple Music, Deezer and YouTube Music. Only details at least two of them agree on are used.")
+            .size(11.5)
+            .color(theme::text_3()),
+    );
+    ui.add_space(4.0);
+    ui.checkbox(&mut f.overwrite, "Also replace details the songs already have");
+    ui.checkbox(&mut f.add_covers, "Add cover art to songs that have none");
+    ui.add_space(4.0);
+    let done = f.rows.iter().filter(|r| matches!(r.state, RowState::Found(_) | RowState::Failed(_))).count();
+    if done < n {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(format!("Looking up {} of {n}…", done + 1)).color(theme::text_2()));
+        });
+    }
+    let (overwrite, add_covers) = (f.overwrite, f.add_covers);
+    egui::ScrollArea::vertical().max_height(400.0).auto_shrink([false, true]).show(ui, |ui| {
+        for row in &mut f.rows {
+            let (changes, cover) = match &row.state {
+                RowState::Found(l) => (planned_changes(l, overwrite), planned_cover(l, add_covers)),
+                _ => (Vec::new(), None),
+            };
+            let has_changes = !changes.is_empty() || cover.is_some();
+            ui.horizontal(|ui| {
+                ui.add_enabled(has_changes, egui::Checkbox::without_text(&mut row.selected));
+                ui.label(RichText::new(&row.name).strong());
+                let (status, color) = match &row.state {
+                    RowState::Waiting => (String::new(), theme::text_3()),
+                    RowState::Searching => ("Looking up…".into(), theme::text_3()),
+                    RowState::Failed(e) => (e.clone(), theme::bad()),
+                    RowState::Found(l) if l.found.matched.len() < 2 || (l.found.title.is_none() && l.found.album.is_none()) => {
+                        (l.found.why_empty().to_string(), theme::warn())
+                    }
+                    RowState::Found(_) if !has_changes => ("Nothing to change".into(), theme::text_3()),
+                    RowState::Found(l) => (format!("Found on {} of {}", l.found.matched.len(), l.found.asked.len()), theme::good()),
+                };
+                if !status.is_empty() {
+                    ui.label(RichText::new(status).size(11.5).color(color));
+                }
+            });
+            if has_changes {
+                ui.indent(row.id, |ui| {
+                    egui::Grid::new(("fill-row", row.id)).num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                        for (i, old, new, sources) in &changes {
+                            ui.label(RichText::new(FIELDS[*i].1).size(12.0).color(theme::text_3()));
+                            let text = if old.trim().is_empty() { (*new).to_string() } else { format!("{}  →  {new}", old.trim()) };
+                            ui.label(RichText::new(text).size(12.0)).on_hover_text(sources);
+                            ui.end_row();
+                        }
+                        if let Some(url) = cover {
+                            ui.label(RichText::new("Cover").size(12.0).color(theme::text_3()));
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(url.to_string())), r, "cover", 3);
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            ui.add_space(4.0);
+        }
+    });
+    let items: Vec<TagItem> = f
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .filter_map(|r| {
+            let RowState::Found(l) = &r.state else { return None };
+            let mut edit = TagEdit::default();
+            for (i, _, new, _) in planned_changes(l, overwrite) {
+                let slot = match FIELDS[i].0 {
+                    "title" => &mut edit.title,
+                    "artist" => &mut edit.artist,
+                    "album" => &mut edit.album,
+                    "albumArtist" => &mut edit.album_artist,
+                    "genre" => &mut edit.genre,
+                    "year" => &mut edit.year,
+                    _ => &mut edit.track,
+                };
+                *slot = Some(new.to_string());
+            }
+            let cover_url = planned_cover(l, add_covers).map(str::to_string);
+            (!edit.is_empty() || cover_url.is_some()).then_some(TagItem { id: r.id, edit, cover_url })
+        })
+        .collect();
+    let label = if items.is_empty() { "Save".to_string() } else { format!("Save {}", plural(items.len(), "song")) };
+    let (ok, cancel) = buttons(ui, &label, false, !items.is_empty(), accent);
+    if ok {
+        let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+        app.run(move |core| api::write_tags_each(core, items), move |app, r| {
+            for id in &ids {
+                app.images.invalidate_track(*id);
+            }
+            if r.errors.is_empty() {
+                app.toasts.success(format!("Tags saved for {}", plural(r.done, "song")));
+            } else {
+                app.toasts.error(format!("{} failed — {}", r.errors.len(), r.errors[0]));
+            }
+        });
+    }
+    ok || cancel
 }
 
 pub fn open_info(app: &mut App, id: i64) {
@@ -446,11 +659,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 close |= cancel;
             }
-            Dialog::Covers { artist, title, query, results, target, busy } => {
+            Dialog::FillOnline(f) => close = fill_online(app, ui, f, accent),
+            Dialog::Covers { artist, title, query, results, target, busy, focused } => {
                 ui.set_width(560.0);
                 ui.label(RichText::new("Find a picture").size(17.0).strong());
                 ui.label(RichText::new("Search for any band, album or artwork.").size(12.0).color(theme::text_3()));
                 let r = ui.add(egui::TextEdit::singleline(query).desired_width(540.0));
+                if !*focused {
+                    *focused = true;
+                    r.request_focus();
+                }
                 let search = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || results.is_none() && !*busy;
                 if search {
                     *busy = true;
@@ -570,8 +788,8 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
                         }
                     }
                     if ui.small_button("Find online").on_hover_text("Suggest pictures for this song or artist").clicked() {
-                        let artist = ed.values[1].clone();
-                        let title = if n == 1 { ed.values[0].clone() } else { String::new() };
+                        let (artist, title) = search_terms(&ed.values, files);
+                        let title = if n == 1 { title } else { String::new() };
                         app.dialogs.stack.push(Dialog::cover_picker(artist, title, CoverTarget::Tags));
                     }
                 });
@@ -585,7 +803,14 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
         ui.vertical(|ui| {
             egui::Grid::new("tag-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 for (i, (_, label)) in FIELDS.iter().enumerate() {
-                    ui.label(RichText::new(*label).size(12.0).color(theme::text_2()));
+                    match &ed.online_sources[i] {
+                        Some(src) => {
+                            ui.label(RichText::new(format!("{label} ✓")).size(12.0).color(theme::good())).on_hover_text(src);
+                        }
+                        None => {
+                            ui.label(RichText::new(*label).size(12.0).color(theme::text_2()));
+                        }
+                    }
                     let hint = if ed.original[i].is_none() { "Different in each file — leave empty to keep" } else { "" };
                     ui.add_enabled(writable, egui::TextEdit::singleline(&mut ed.values[i]).hint_text(hint).desired_width(300.0));
                     ui.end_row();
@@ -617,10 +842,34 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
                     _ => t.to_string(),
                 };
             }
+            let hint = "Look up title, artist, album, year, track and genre on MusicBrainz, Apple Music, Deezer and YouTube Music. \
+                        Only details at least two of them agree on are filled in. Nothing is saved until you press Save.";
+            if ui.add_enabled(writable && !ed.online_busy, egui::Button::new("Fill from online").small()).on_hover_text(hint).clicked() {
+                let (artist, title) = search_terms(&ed.values, files);
+                let duration = app.lib.track(f.id).map(|t| t.duration).filter(|d| *d > 1.0);
+                let want_cover = cover_ok && ed.cover == "keep" && !f.info.has_cover;
+                ed.online_busy = true;
+                ed.online_note = None;
+                app.run(move |_| api::lookup_tags(artist, title, duration), move |app, found| apply_online(app, found, want_cover));
+            }
+            if ed.online_busy {
+                ui.spinner();
+            }
         });
+        if let Some((note, ok)) = &ed.online_note {
+            ui.label(RichText::new(note.as_str()).size(11.5).color(if *ok { theme::good() } else { theme::warn() }));
+        }
     } else {
         ui.checkbox(&mut ed.fill_from_names, "Set artist & title from each file name");
         ui.checkbox(&mut ed.rename_from_tags, "Rename files to match their tags");
+        if ui
+            .add_enabled(writable, egui::Button::new("Fill from online…").small())
+            .on_hover_text("Look each song up online and review what would change before saving")
+            .clicked()
+        {
+            app.actions.push(Action::FillOnline(ed.ids.clone()));
+            close = true;
+        }
     }
     if !writable {
         ui.colored_label(theme::warn(), "Some of these files can't be edited (their format needs ffmpeg).");
@@ -681,6 +930,54 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
         close = true;
     }
     close
+}
+
+/// Artist and title to search for: what the fields say, or else what the file name says.
+fn search_terms(values: &[String], files: &[TagsOut]) -> (String, String) {
+    let first = files.first();
+    let artist = Some(values[1].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| first.and_then(|f| f.name_band.clone()))
+        .unwrap_or_default();
+    let title = Some(values[0].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| first.map(|f| f.name_title.clone()))
+        .unwrap_or_default();
+    (artist, title)
+}
+
+/// Puts what was found online into the open tag editor (the user still has to press Save).
+fn apply_online(app: &mut App, found: OnlineTags, want_cover: bool) {
+    let Some(ed) = tag_editor_mut(app) else { return };
+    ed.online_busy = false;
+    let mut filled = 0;
+    for (i, (k, _)) in FIELDS.iter().enumerate() {
+        ed.online_sources[i] = None;
+        if let Some(f) = found.field(k) {
+            if ed.values[i].trim() != f.value {
+                ed.values[i] = f.value.clone();
+                filled += 1;
+            }
+            ed.online_sources[i] = Some(f.sources_text());
+        }
+    }
+    let confirmed = ed.online_sources.iter().filter(|s| s.is_some()).count();
+    ed.online_note = Some(if confirmed == 0 {
+        (found.why_empty().to_string(), false)
+    } else {
+        let names: Vec<&str> = found.matched.iter().map(|s| s.name()).collect();
+        let what = if filled == 0 { "Everything already matches".to_string() } else { format!("Filled in {}", plural(filled, "field")) };
+        (format!("{what} — found on {}. Check it, then Save.", names.join(", ")), true)
+    });
+    if let Some(url) = found.cover.filter(|_| want_cover) {
+        app.run(move |core| api::fetch_cover(core, url), |app, path| {
+            if let Some(ed) = tag_editor_mut(app) {
+                if ed.cover == "keep" {
+                    ed.cover = path;
+                }
+            }
+        });
+    }
 }
 
 fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: Color32) -> bool {
