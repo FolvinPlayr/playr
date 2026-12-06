@@ -53,9 +53,18 @@ pub struct Skin {
 
 type Files = &'static [(&'static str, &'static [u8])];
 
+#[cfg(bog_art)]
 macro_rules! pack {
     ($dir:literal: $($name:literal),*) => {
         &[$(($name, include_bytes!(concat!("../../assets/skins/", $dir, "/", $name, ".png")) as &[u8])),*]
+    };
+}
+
+/// Built without assets/skins/ (see build.rs): the packs are empty and not offered.
+#[cfg(not(bog_art))]
+macro_rules! pack {
+    ($dir:literal: $($name:literal),*) => {
+        &[]
     };
 }
 
@@ -78,15 +87,27 @@ pub fn get() -> Option<Rc<Skin>> {
     ACTIVE.with(|a| a.borrow().clone())
 }
 
+/// A skin's sprites, season, edge drop and sidebar cap; None for the plain look.
+fn spec(id: &str) -> Option<(Files, Season, f32, bool)> {
+    match id {
+        "bog" => Some((BOG, Season::Bog, 3.0, false)),
+        "bog_winter" => Some((BOG_WINTER, Season::Winter, 15.0, true)),
+        "bog_fall" => Some((BOG_FALL, Season::Fall, 14.0, false)),
+        _ => None,
+    }
+}
+
+/// Whether this build can show a skin (the plain look always; Bog only with its art).
+pub fn available(id: &str) -> bool {
+    spec(id).is_none_or(|(files, ..)| !files.is_empty())
+}
+
 /// Loads a skin's sprites onto the GPU (and drops the previous skin's).
 pub fn load(ctx: &Context, id: &str) {
-    let skin = match id {
-        "bog" => Some(build(ctx, id, BOG, Season::Bog, 3.0, false)),
-        "bog_winter" => Some(build(ctx, id, BOG_WINTER, Season::Winter, 15.0, true)),
-        "bog_fall" => Some(build(ctx, id, BOG_FALL, Season::Fall, 14.0, false)),
-        _ => None,
-    };
-    ACTIVE.with(|a| *a.borrow_mut() = skin.map(Rc::new));
+    let skin = spec(id)
+        .filter(|(files, ..)| !files.is_empty())
+        .map(|(files, season, edge_drop, sidebar_cap)| Rc::new(build(ctx, id, files, season, edge_drop, sidebar_cap)));
+    ACTIVE.with(|a| *a.borrow_mut() = skin);
 }
 
 fn build(ctx: &Context, id: &str, files: Files, season: Season, edge_drop: f32, sidebar_cap: bool) -> Skin {

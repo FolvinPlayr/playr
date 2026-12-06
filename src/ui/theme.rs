@@ -94,7 +94,7 @@ pub const SKINS: [(&str, &str, &str); 2] = [
 
 /// The skin a skin id belongs to: "bog_winter" is a colour of "bog".
 pub fn skin_family(id: &str) -> &str {
-    if id.starts_with("bog") {
+    if id.starts_with("bog") && super::skin::available(id) {
         "bog"
     } else {
         "default"
@@ -210,6 +210,8 @@ pub fn accent_named(name: &str) -> Accent {
 }
 
 pub fn apply(ctx: &egui::Context, accent_name: &str, skin: &str) {
+    // A skin this build has no art for falls back to the plain look.
+    let skin = if super::skin::available(skin) { skin } else { "default" };
     let p = palette_for(skin);
     PALETTE.with(|c| c.set(p));
     super::skin::load(ctx, skin);

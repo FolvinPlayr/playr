@@ -200,7 +200,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             section(ui, "Appearance", "", |ui| {
                 let family = theme::skin_family(&s.skin);
                 row(ui, "Skin", "The whole look of the player.", |ui| {
-                    for (id, name, about) in theme::SKINS {
+                    for (id, name, about) in theme::SKINS.into_iter().filter(|(id, ..)| skin::available(id)) {
                         if ui.selectable_label(family == id, name).on_hover_text(about).clicked() && family != id {
                             app.update_settings(json!({ "skin": id }));
                         }
