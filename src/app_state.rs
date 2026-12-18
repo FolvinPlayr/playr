@@ -108,6 +108,7 @@ impl Core {
             .expect("spawn rescan thread");
         self.request_rescan();
         watcher::restart(self);
+        crate::ytplaylists::start_sync(self.clone());
     }
 
     pub fn request_rescan(&self) {

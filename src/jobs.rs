@@ -41,11 +41,19 @@ pub struct Jobs {
 pub struct JobHandle {
     pub id: u64,
     pub cancel: Arc<AtomicBool>,
+    /// For one step of a batch: its share of the progress bar and a prefix for its messages.
+    part: Option<(f64, f64, Arc<str>)>,
 }
 
 impl JobHandle {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// A handle for one step of a batch job: its progress fills `from..to` of the bar and its
+    /// messages start with `prefix` ("3/20 · Downloading… 40%").
+    pub fn part(&self, from: f64, to: f64, prefix: &str) -> JobHandle {
+        JobHandle { id: self.id, cancel: self.cancel.clone(), part: Some((from, to, prefix.into())) }
     }
 }
 
@@ -84,7 +92,7 @@ impl Jobs {
             id
         };
         self.emit();
-        JobHandle { id, cancel }
+        JobHandle { id, cancel, part: None }
     }
 
     fn update(&self, id: u64, force: bool, f: impl FnOnce(&mut Job)) {
@@ -108,7 +116,12 @@ impl Jobs {
     }
 
     pub fn progress(&self, h: &JobHandle, progress: f64, message: impl Into<String>) {
-        let message = message.into();
+        let mut message = message.into();
+        let mut progress = progress;
+        if let Some((from, to, prefix)) = &h.part {
+            progress = from + progress.clamp(0.0, 1.0) * (to - from);
+            message = format!("{prefix} · {message}");
+        }
         self.update(h.id, false, |j| {
             j.progress = progress.clamp(0.0, 1.0);
             j.message = message;

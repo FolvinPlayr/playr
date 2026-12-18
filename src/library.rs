@@ -8,7 +8,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -74,6 +74,16 @@ pub struct AliasOut {
     pub target_name: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtExportOut {
+    pub yt_playlist_id: String,
+    /// Songs in the folder not on YouTube yet (being found, or waiting for you to check).
+    pub pending: usize,
+    /// Why the last sync held something back, or failed.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -85,6 +95,31 @@ pub struct Snapshot {
     pub scanning: bool,
     #[serde(skip)]
     pub index: HashMap<i64, usize>,
+    /// Playlists imported from YouTube.
+    pub yt_playlists: Vec<crate::ytplaylists::YtPlaylistOut>,
+    /// Folder playlists kept in sync with a copy on YouTube, by playlist id.
+    pub yt_exports: HashMap<i64, YtExportOut>,
+    /// Songs known to be a YouTube video: video id → track id.
+    #[serde(skip)]
+    pub yt_links: HashMap<String, i64>,
+    /// `ytplaylists::song_key` → track id, to spot online songs you already have.
+    #[serde(skip)]
+    pub by_song: HashMap<String, i64>,
+}
+
+impl Snapshot {
+    /// Your own file of an online song, if you have it.
+    pub fn local_copy(&self, item: &crate::player::OnlineItem) -> Option<i64> {
+        self.yt_links
+            .get(&item.video_id)
+            .or_else(|| self.by_song.get(&crate::ytplaylists::song_key(&item.artist, &item.title)))
+            .copied()
+            .filter(|id| self.index.contains_key(id))
+    }
+
+    pub fn yt_playlist(&self, id: i64) -> Option<&crate::ytplaylists::YtPlaylistOut> {
+        self.yt_playlists.iter().find(|p| p.id == id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +257,17 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         drop(stmt);
         (rows, load_plays(&conn, None)?, load_aliases(&conn)?, load_playlists(&conn)?)
     };
+    let (yt_playlists, yt_exports, yt_sent) = {
+        let conn = core.db.lock();
+        let mut stmt = conn.prepare("SELECT playlist_id, yt_playlist_id, note FROM yt_exports")?;
+        let exports = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, YtExportOut { yt_playlist_id: r.get(1)?, pending: 0, note: r.get(2)? })))?
+            .collect::<rusqlite::Result<HashMap<i64, YtExportOut>>>()?;
+        let mut stmt = conn.prepare("SELECT playlist_id, track_id FROM yt_export_items")?;
+        let sent = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<HashSet<(i64, i64)>>>()?;
+        drop(stmt);
+        (crate::ytplaylists::load_all(&conn)?, exports, sent)
+    };
 
     let analyses: Vec<naming::Analysis> = rows.iter().map(|r| naming::analyze(file_stem(&r.file_name))).collect();
     let parsed = naming::resolve(&analyses);
@@ -291,8 +337,10 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
     let index = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let yt_links = crate::ytplaylists::load_links(&core.db.lock(), &tracks)?;
+    let by_song = tracks.iter().map(|t| (crate::ytplaylists::song_key(&t.band, &t.title), t.id)).collect();
 
-    let playlists = playlists
+    let playlists: Vec<PlaylistOut> = playlists
         .into_iter()
         .map(|p| {
             let folders: Vec<PlaylistFolderOut> = p
@@ -326,6 +374,15 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         aliases.into_iter().map(|(alias_key, target_name)| AliasOut { alias_key, target_name }).collect();
     alias_list.sort_by(|a, b| a.alias_key.cmp(&b.alias_key));
 
+    let yt_exports: HashMap<i64, YtExportOut> = yt_exports
+        .into_iter()
+        .map(|(id, mut e)| {
+            let ids = playlists.iter().find(|p: &&PlaylistOut| p.id == id).map(|p| p.track_ids.as_slice()).unwrap_or(&[]);
+            e.pending = ids.iter().filter(|t| !yt_sent.contains(&(id, **t))).count();
+            (id, e)
+        })
+        .collect();
+
     Ok(Snapshot {
         version: core.next_version(),
         tracks,
@@ -334,6 +391,10 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         aliases: alias_list,
         scanning: core.scanning.load(Ordering::SeqCst),
         index,
+        yt_playlists,
+        yt_exports,
+        yt_links,
+        by_song,
     })
 }
 

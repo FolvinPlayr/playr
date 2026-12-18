@@ -60,8 +60,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         if over {
             ui.painter().rect_stroke(rect.shrink(2.0), 6, (2.0, accent.main), egui::StrokeKind::Inside);
             if ui.input(|i| i.pointer.any_released()) {
-                if let Some(ids) = app.song_drag.take() {
-                    app.player.insert_at(0, ids.into_iter().map(|id| Item::Local { id }).collect());
+                if let Some(items) = app.song_drag.take() {
+                    app.player.insert_at(0, items);
                 }
             }
         }
@@ -207,8 +207,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     if let Some(at) = song_drop {
-        if let Some(ids) = app.song_drag.take() {
-            app.player.insert_at(at, ids.into_iter().map(|id| Item::Local { id }).collect());
+        if let Some(items) = app.song_drag.take() {
+            app.player.insert_at(at, items);
         }
     } else if let Some(p) = pointer.filter(|p| app.song_drag.is_some() && list_rect.contains(*p)) {
         edge_scroll(ui, list_rect, p);
@@ -243,19 +243,19 @@ fn edge_scroll(ui: &egui::Ui, list_rect: Rect, p: Pos2) {
 /// While songs are carried from a song list: a label follows the pointer. Letting go anywhere
 /// but the queue (which takes the drop itself, earlier in the frame) cancels the drag.
 pub fn song_drag_ghost(app: &mut App, ctx: &egui::Context) {
-    let Some(ids) = &app.song_drag else { return };
+    let Some(items) = &app.song_drag else { return };
     let pointer = ctx.input(|i| i.pointer.interact_pos());
     let Some(p) = pointer.filter(|_| ctx.input(|i| i.pointer.primary_down())) else {
         app.song_drag = None;
         return;
     };
-    let (title, sub) = match ids.as_slice() {
-        [id] => actions::item_title(&app.lib, &Item::Local { id: *id }),
-        _ => (plural(ids.len(), "song"), String::new()),
+    let (title, sub) = match items.as_slice() {
+        [item] => actions::item_title(&app.lib, item),
+        _ => (plural(items.len(), "song"), String::new()),
     };
     let sub = if !app.prefs.queue_open {
         "Drop on the queue button to add at the end".to_string()
-    } else if ids.len() > 1 {
+    } else if items.len() > 1 {
         "Drop on the queue".to_string()
     } else {
         sub

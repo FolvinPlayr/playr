@@ -48,11 +48,26 @@ pub enum Action {
     ClearPlaylistImage(i64),
     Download(crate::player::OnlineItem),
     Rescan,
+    /// Play these (local or online) songs; `shuffle` None follows the shuffle button.
+    PlayItems { items: Vec<Item>, start: Option<usize>, shuffle: Option<bool>, ctx: Option<Context> },
+    YtImport,
+    /// Sync an imported playlist with YouTube now; `quiet`: no toast unless it changed.
+    YtSync { id: i64, quiet: bool },
+    /// Stop keeping a folder playlist's YouTube copy in sync (the copy stays on YouTube).
+    YtStopExport(i64),
+    YtDownload { label: String, items: Vec<crate::player::OnlineItem> },
+    /// Export a folder playlist to the linked YouTube account.
+    YtExport(i64),
+    YtRename(i64),
+    YtRemove(i64),
+    YtRemoveItems { id: i64, video_ids: Vec<String> },
+    OpenUrl(String),
     // Confirmed versions of the destructive actions above.
     ResetStatsNow(Vec<i64>),
     DeleteNow(Vec<i64>),
     RemoveLibraryFolderNow(String),
     RemovePlaylistNow(i64),
+    YtRemoveNow(i64),
 }
 
 /// Title and band of a queue item, for display.
@@ -64,6 +79,12 @@ pub fn item_title(lib: &Library, item: &Item) -> (String, String) {
         },
         Item::Online(o) => (o.title.clone(), o.artist.clone()),
     }
+}
+
+/// Puts a link on the clipboard and says so.
+pub fn copy_link(app: &mut App, ui: &Ui, url: String) {
+    ui.ctx().copy_text(url);
+    app.toasts.info("Link copied");
 }
 
 pub fn plural(n: usize, word: &str) -> String {
@@ -94,8 +115,66 @@ pub fn trash_name() -> &'static str {
     }
 }
 
-fn locals(ids: &[i64]) -> Vec<Item> {
+pub fn locals(ids: &[i64]) -> Vec<Item> {
     ids.iter().map(|&id| Item::Local { id }).collect()
+}
+
+/// Online songs as queue items: your own file where you have the song, the stream otherwise.
+pub fn online_items(lib: &Library, items: &[crate::player::OnlineItem]) -> Vec<Item> {
+    items
+        .iter()
+        .map(|o| match lib.snap.local_copy(o) {
+            Some(id) => Item::Local { id },
+            None => Item::Online(o.clone()),
+        })
+        .collect()
+}
+
+/// Right-click menu of a playlist imported from YouTube.
+pub fn yt_playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
+    let lib = app.lib.clone();
+    let Some(pl) = lib.snap.yt_playlist(id) else { return };
+    let ctx = Context::new(Ctx::YouTube { id }, pl.name.clone());
+    if ui.button("🔀  Shuffle").clicked() {
+        app.actions.push(Action::PlayItems { items: online_items(&lib, &pl.items), start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
+        ui.close();
+    }
+    if ui.button("▶  Play in order").clicked() {
+        app.actions.push(Action::PlayItems { items: online_items(&lib, &pl.items), start: None, shuffle: Some(false), ctx: Some(ctx) });
+        ui.close();
+    }
+    if ui.button("＋  Add to queue").clicked() {
+        app.actions.push(Action::Enqueue(online_items(&lib, &pl.items)));
+        app.toasts.info(format!("Added {} to the queue", plural(pl.items.len(), "song")));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("⟳  Sync now").on_hover_text("It also syncs by itself every 15 minutes, and when you open it").clicked() {
+        app.actions.push(Action::YtSync { id, quiet: false });
+        ui.close();
+    }
+    if ui.button("⬇  Download all…").clicked() {
+        app.actions.push(Action::YtDownload { label: pl.name.clone(), items: pl.items.clone() });
+        ui.close();
+    }
+    if ui.button("📋  Copy link").clicked() {
+        copy_link(app, ui, pl.url());
+        ui.close();
+    }
+    ui.separator();
+    let rename_tip = if pl.editable { "On YouTube too" } else { "Only in Playr (it's not your playlist on YouTube)" };
+    if ui.button("✏  Rename playlist…").on_hover_text(rename_tip).clicked() {
+        app.actions.push(Action::YtRename(id));
+        ui.close();
+    }
+    if ui
+        .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
+        .on_hover_text("Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders")
+        .clicked()
+    {
+        app.actions.push(Action::YtRemove(id));
+        ui.close();
+    }
 }
 
 /// Right-click menu for one or more songs.
@@ -354,6 +433,41 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         app.actions.push(Action::RenamePlaylist(id));
         ui.close();
     }
+    if app.settings.youtube_playlists {
+        ui.separator();
+        match lib.snap.yt_exports.get(&id) {
+            Some(e) => {
+                ui.label(egui::RichText::new("⟳  Kept in sync with YouTube").size(12.0).color(super::theme::text_3()))
+                    .on_hover_text("Songs added to the folder go up by themselves when they're found for sure; songs gone from it come off");
+                if let Some(note) = &e.note {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("⚠ {note}")).size(11.5).color(super::theme::warn())).wrap());
+                }
+                if e.pending > 0
+                    && ui
+                        .button(format!("▲  Songs not on YouTube yet ({})…", e.pending))
+                        .on_hover_text("The ones that weren't found for sure: check them and add them")
+                        .clicked()
+                {
+                    app.actions.push(Action::YtExport(id));
+                    ui.close();
+                }
+                if ui.button("📋  Copy YouTube link").on_hover_text("The playlist on YouTube it's kept in sync with").clicked() {
+                    copy_link(app, ui, crate::ytplaylists::playlist_url(&e.yt_playlist_id));
+                    ui.close();
+                }
+                if ui.button("Stop syncing to YouTube").on_hover_text("The playlist stays on YouTube as it is").clicked() {
+                    app.actions.push(Action::YtStopExport(id));
+                    ui.close();
+                }
+            }
+            None => {
+                if ui.button("▲  Export to YouTube…").on_hover_text("Make a playlist of these songs on your YouTube account").clicked() {
+                    app.actions.push(Action::YtExport(id));
+                    ui.close();
+                }
+            }
+        }
+    }
     ui.separator();
     if ui
         .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
@@ -596,6 +710,74 @@ pub fn apply(app: &mut App, action: Action) {
                 app.go(Route::Songs);
             }
         }),
+        Action::PlayItems { items, start, shuffle, ctx } => {
+            let shuffle = shuffle.unwrap_or(app.player.shuffle);
+            app.player.play_items(items, start, shuffle, ctx, true);
+        }
+        Action::YtImport => super::ytdialogs::open_import(app),
+        Action::YtSync { id, quiet } => {
+            if !app.yt_view.syncing.insert(id) {
+                return;
+            }
+            app.spawn_core(move |core| api::yt_sync(core, id), move |app, r| {
+                app.yt_view.syncing.remove(&id);
+                match r {
+                    Ok(s) if s.added + s.removed == 0 && s.renamed.is_none() => {
+                        if !quiet {
+                            app.toasts.success("Already in sync with YouTube");
+                        }
+                    }
+                    Ok(s) => {
+                        let mut parts = Vec::new();
+                        if s.added > 0 {
+                            parts.push(format!("{} added", plural(s.added, "song")));
+                        }
+                        if s.removed > 0 {
+                            parts.push(format!("{} removed", plural(s.removed, "song")));
+                        }
+                        if let Some(name) = s.renamed {
+                            parts.push(format!("renamed to “{name}”"));
+                        }
+                        app.toasts.success(format!("Synced with YouTube: {}", parts.join(", ")));
+                    }
+                    // Shown on the playlist's page.
+                    Err(e) if quiet => eprintln!("sync failed: {e}"),
+                    Err(e) => app.toasts.error(e),
+                }
+            });
+        }
+        Action::YtStopExport(id) => app.run(move |core| api::yt_stop_export(core, id), |app, _| {
+            app.toasts.info("No longer kept in sync; the playlist stays on YouTube")
+        }),
+        Action::YtDownload { label, items } => super::ytdialogs::open_download(app, label, items),
+        Action::YtExport(id) => super::ytdialogs::open_export(app, id),
+        Action::YtRename(id) => {
+            if let Some(p) = app.lib.snap.yt_playlist(id) {
+                app.dialogs.push(Dialog::prompt("Rename playlist", "Name", p.name.clone(), String::new(), "", "Rename", super::dialogs::PromptKind::RenameYt(id)));
+            }
+        }
+        Action::YtRemove(id) => {
+            let name = app.lib.snap.yt_playlist(id).map(|p| p.name.clone()).unwrap_or_default();
+            app.dialogs.push(Dialog::confirm(
+                format!("Remove “{name}”?"),
+                "It's only removed from Playr: the playlist stays on YouTube, and songs you downloaded stay in your folders.".into(),
+                "Remove",
+                true,
+                Action::YtRemoveNow(id),
+            ));
+        }
+        Action::YtRemoveNow(id) => app.run(move |core| api::yt_remove(core, id), move |app, _| {
+            if app.route == Route::YtPlaylist(id) {
+                app.go(Route::Bands);
+            }
+        }),
+        Action::YtRemoveItems { id, video_ids } => {
+            let n = video_ids.len();
+            app.run(move |core| api::yt_remove_items(core, id, video_ids), move |app, _| {
+                app.toasts.info(format!("Took {} out of the playlist, on YouTube too", plural(n, "song")))
+            })
+        }
+        Action::OpenUrl(url) => app.run(move |_| api::open_url(url), |_, _| {}),
     }
 }
 

@@ -21,6 +21,8 @@ mod toasts;
 mod tracklist;
 mod viz;
 mod widgets;
+mod ytdialogs;
+mod ytlist;
 
 pub use actions::Action;
 
@@ -45,6 +47,8 @@ pub enum Route {
     Playlist(i64),
     Stats,
     Settings,
+    /// A playlist imported from YouTube.
+    YtPlaylist(i64),
 }
 
 /// Interface preferences remembered between runs.
@@ -64,6 +68,8 @@ pub struct UiPrefs {
     pub queue_width: f32,
     /// Song list columns the user collapsed ("album", "plays", ...).
     pub hidden_cols: HashSet<String>,
+    /// Sidebar sections the user folded away ("library", "folders", "youtube").
+    pub folded: HashSet<String>,
     /// Showing the mini player instead of the full window.
     pub mini: bool,
     pub mini_width: f32,
@@ -89,6 +95,7 @@ impl Default for UiPrefs {
             sidebar_width: 220.0,
             queue_width: 320.0,
             hidden_cols: HashSet::new(),
+            folded: HashSet::new(),
             mini: false,
             mini_width: mini::DEFAULT_WIDTH,
             mini_queue: false,
@@ -115,6 +122,7 @@ pub struct App {
     tasks_rx: mpsc::Receiver<Done>,
     pub ctx: egui::Context,
     pub songs: songs::SongsView,
+    pub yt_view: ytlist::YtListView,
     pub bands_view: bands::BandsView,
     pub stats_view: stats_view::StatsView,
     pub settings_view: settings_view::SettingsView,
@@ -136,7 +144,7 @@ pub struct App {
     /// Queue entry (qid) outlined as the current "find in queue" match.
     pub queue_mark: Option<u64>,
     /// Songs being carried from a song list to drop into the queue.
-    pub song_drag: Option<Vec<i64>>,
+    pub song_drag: Option<Vec<crate::player::Item>>,
     pub scanning: bool,
     pub scan_progress: Option<(u64, u64)>,
     pub has_ytdlp: bool,
@@ -188,7 +196,8 @@ impl App {
             Route::Settings
         } else {
             match prefs.route.clone() {
-                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings)) => r,
+                Some(Route::YtPlaylist(_)) if !settings.youtube_playlists => Route::Songs,
+                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings | Route::YtPlaylist(_))) => r,
                 None => Route::Bands,
             }
         };
@@ -208,6 +217,7 @@ impl App {
             tasks_rx,
             ctx,
             songs: songs::SongsView::default(),
+            yt_view: ytlist::YtListView::default(),
             bands_view: bands::BandsView::default(),
             stats_view: stats_view::StatsView::default(),
             settings_view: settings_view::SettingsView::default(),
@@ -267,8 +277,13 @@ impl App {
         });
     }
 
+    /// Pages that can be shown: YouTube playlists only while they're switched on in Settings.
+    fn allowed(&self, route: &Route) -> bool {
+        self.settings.youtube_playlists || !matches!(route, Route::YtPlaylist(_))
+    }
+
     pub fn go(&mut self, route: Route) {
-        if route == self.route {
+        if route == self.route || !self.allowed(&route) {
             return;
         }
         let prev = std::mem::replace(&mut self.route, route.clone());
@@ -282,16 +297,19 @@ impl App {
     }
 
     pub fn back(&mut self) {
-        if let Some(r) = self.back_stack.pop() {
-            self.route = r.clone();
-            self.prefs.route = Some(r);
-            self.prefs_dirty = true;
-            self.on_route_changed();
+        while let Some(r) = self.back_stack.pop() {
+            if self.allowed(&r) {
+                self.route = r.clone();
+                self.prefs.route = Some(r);
+                self.prefs_dirty = true;
+                self.on_route_changed();
+                return;
+            }
         }
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.back_stack.is_empty()
+        self.back_stack.iter().any(|r| self.allowed(r))
     }
 
     fn on_route_changed(&mut self) {
@@ -299,6 +317,7 @@ impl App {
             Route::Songs | Route::Band(_) | Route::Playlist(_) => self.songs.open(&self.route),
             Route::Stats => stats_view::load(self),
             Route::Settings => settings_view::opened(self),
+            Route::YtPlaylist(id) => ytlist::opened(self, id),
             Route::Bands => {}
         }
     }
@@ -477,6 +496,7 @@ impl eframe::App for App {
                         Route::Bands => bands::show(self, ui),
                         Route::Stats => stats_view::show(self, ui),
                         Route::Settings => settings_view::show(self, ui),
+                        Route::YtPlaylist(id) => ytlist::show(self, ui, id),
                     }
                 });
             skin::decorate(ui, panels);

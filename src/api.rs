@@ -8,7 +8,8 @@ use crate::library::{self, ScanReport, TrackOut};
 use crate::settings::Settings;
 use crate::tools::{self, ToolStatus};
 use crate::youtube::{self, DownloadRequest, Prepared, SearchResult};
-use crate::{naming, tags, util, watcher};
+use crate::player::OnlineItem;
+use crate::{naming, tags, util, watcher, ytapi, ytplaylists, ytweb};
 use anyhow::{bail, Context};
 use rusqlite::params;
 use serde::Serialize;
@@ -449,6 +450,10 @@ pub fn yt_search(core: &Arc<Core>, query: String, kind: Option<String>) -> Res<V
     blocking(move || youtube::search(&query, kind.as_deref().unwrap_or("song"), ytdlp.as_deref()))
 }
 
+pub fn yt_search_playlists(query: String) -> Res<Vec<youtube::PlaylistResult>> {
+    blocking(move || youtube::search_playlists(&query))
+}
+
 pub fn yt_prepare(core: &Arc<Core>, video_id: String) -> Res<Prepared> {
     let core = core.clone();
     blocking(move || youtube::prepare(&core, &video_id))
@@ -508,6 +513,153 @@ pub fn update_ytdlp(core: &Arc<Core>) -> Res<String> {
         let out = tools::command(&ytdlp).arg("-U").output()?;
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         Ok(text.trim().to_string())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// YouTube playlists and the linked account
+
+pub fn yt_import(core: &Arc<Core>, link: String) -> Res<ytplaylists::Imported> {
+    let core = core.clone();
+    blocking(move || {
+        let id = ytplaylists::playlist_id(&link).context("that doesn't look like a YouTube playlist link")?;
+        ytplaylists::import(&core, &id)
+    })
+}
+
+pub fn yt_stop_export(core: &Arc<Core>, playlist: i64) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::stop_export(&core, playlist))
+}
+
+pub fn yt_sync(core: &Arc<Core>, id: i64) -> Res<ytplaylists::Synced> {
+    let core = core.clone();
+    blocking(move || ytplaylists::sync(&core, id))
+}
+
+pub fn yt_rename(core: &Arc<Core>, id: i64, name: String) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::rename(&core, id, &name))
+}
+
+pub fn yt_remove(core: &Arc<Core>, id: i64) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::remove(&core, id))
+}
+
+pub fn yt_remove_items(core: &Arc<Core>, id: i64, video_ids: Vec<String>) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::remove_items(&core, id, &video_ids))
+}
+
+/// Downloads songs one after another as one background job.
+pub fn yt_download_many(core: &Arc<Core>, label: String, items: Vec<OnlineItem>, folder: String, format: String, embed: bool) -> Res<()> {
+    let core = core.clone();
+    core.tools.read().require_ytdlp().map_err(|e| e.to_string())?;
+    if format != "original" {
+        core.tools.read().require_ffmpeg().map_err(|e| e.to_string())?;
+    }
+    {
+        let mut s = core.settings.write();
+        s.download_format = format.clone();
+        s.embed_cover = embed;
+    }
+    let _ = core.save_settings();
+    let job = core.jobs.start("download", &label);
+    std::thread::spawn(move || match ytplaylists::download_many(&core, &items, &folder, &format, embed, &job) {
+        Ok(summary) => core.jobs.done(&job, summary, Some(folder)),
+        Err(e) => core.jobs.fail(&job, format!("{e:#}")),
+    });
+    Ok(())
+}
+
+pub fn yt_account(core: &Arc<Core>) -> Res<ytapi::AccountStatus> {
+    Ok(ytapi::status(core))
+}
+
+pub fn yt_set_client_file(core: &Arc<Core>, path: String) -> Res<ytapi::AccountStatus> {
+    let core = core.clone();
+    blocking(move || {
+        ytapi::set_client_file(&core, &path)?;
+        Ok(ytapi::status(&core))
+    })
+}
+
+pub fn yt_set_client(core: &Arc<Core>, id: String, secret: String) -> Res<ytapi::AccountStatus> {
+    let core = core.clone();
+    blocking(move || {
+        ytapi::set_client(&core, &id, &secret)?;
+        Ok(ytapi::status(&core))
+    })
+}
+
+pub fn yt_link(core: &Arc<Core>) -> Res<ytapi::AccountStatus> {
+    let core = core.clone();
+    blocking(move || {
+        ytapi::link(&core)?;
+        Ok(ytapi::status(&core))
+    })
+}
+
+pub fn yt_unlink(core: &Arc<Core>, forget_client: bool) -> Res<ytapi::AccountStatus> {
+    let core = core.clone();
+    blocking(move || {
+        if forget_client {
+            ytapi::forget_client(&core)?;
+        } else {
+            ytapi::unlink(&core)?;
+        }
+        Ok(ytapi::status(&core))
+    })
+}
+
+/// Through the linked account when there is one, otherwise the browser's sign-in.
+pub fn yt_my_playlists(core: &Arc<Core>) -> Res<Vec<ytapi::AccountPlaylist>> {
+    let core = core.clone();
+    blocking(move || if ytapi::linked(&core) { ytapi::my_playlists(&core) } else { ytweb::my_playlists(&core) })
+}
+
+pub fn yt_export_state(core: &Arc<Core>, playlist: i64) -> Res<ytplaylists::ExportState> {
+    let core = core.clone();
+    blocking(move || ytplaylists::export_state(&core, playlist))
+}
+
+pub fn yt_export_match(core: &Arc<Core>, track_id: i64) -> Res<ytplaylists::ExportMatch> {
+    let core = core.clone();
+    blocking(move || ytplaylists::match_track(&core, track_id))
+}
+
+pub fn yt_export(core: &Arc<Core>, playlist: i64, title: String, privacy: String, picks: Vec<ytplaylists::ExportPick>) -> Res<()> {
+    let core = core.clone();
+    if !ytapi::linked(&core) && !ytweb::signed_in(&core) {
+        return Err(format!("exporting needs your YouTube sign-in: {}", ytweb::NO_SIGN_IN));
+    }
+    let job = core.jobs.start("export", &format!("Export “{title}” to YouTube"));
+    std::thread::spawn(move || match ytplaylists::export(&core, playlist, &title, &privacy, picks, &job) {
+        Ok(summary) => core.jobs.done(&job, summary, None),
+        Err(e) => core.jobs.fail(&job, format!("{e:#}")),
+    });
+    Ok(())
+}
+
+pub fn open_url(url: String) -> Res<()> {
+    opener::open_browser(&url).map_err(|e| e.to_string())
+}
+
+pub fn test_youtube_sign_in(core: &Arc<Core>, choice: String) -> Res<String> {
+    let core = core.clone();
+    blocking(move || {
+        let ytdlp = core.tools.read().require_ytdlp()?.to_path_buf();
+        // The account first (the cookies Playr signs its own requests with), then playback
+        // the way yt-dlp borrows the sign-in.
+        let account = ytweb::test(&core)?;
+        let source = youtube::sign_in_source(&choice);
+        Ok(match youtube::test_sign_in(&ytdlp, &choice)? {
+            Some(warning) => format!("Signed in as {account}, but YouTube warned when playing: {warning}"),
+            None => format!(
+                "Works: signed in as {account}. Playr uses {source} for your playlists, and for playback only when YouTube asks for a sign-in."
+            ),
+        })
     })
 }
 
@@ -592,9 +744,31 @@ pub fn fetch_cover(core: &Arc<Core>, url: String) -> Res<String> {
     blocking(move || crate::extras::fetch_cover(&core, &url).map(|p| util::path_str(&p)))
 }
 
+/// Recognises a song by its sound and looks it up online; if it isn't recognised, it's looked
+/// up by `artist` and `title` (what its tags or file name say).
+fn find_online(path: &str, artist: &str, title: &str, duration: Option<f64>) -> crate::lookup::OnlineTags {
+    use crate::shazam::Outcome;
+    let (heard, error) = match crate::shazam::listen(Path::new(path), duration) {
+        Outcome::Heard(h) => (Some(h), None),
+        Outcome::Unknown => (None, None),
+        Outcome::Failed(e) => (None, Some(e)),
+    };
+    let mut found = crate::lookup::lookup(artist, title, duration, heard);
+    found.listen_error = error;
+    found
+}
+
 /// Song details confirmed by at least two online services.
-pub fn lookup_tags(artist: String, title: String, duration: Option<f64>) -> Res<crate::lookup::OnlineTags> {
-    Ok(crate::lookup::lookup(&artist, &title, duration))
+pub fn lookup_tags(core: &Arc<Core>, id: i64, artist: String, title: String) -> Res<crate::lookup::OnlineTags> {
+    let core = core.clone();
+    blocking(move || {
+        let track = {
+            let snap = core.snapshot();
+            snap.index.get(&id).map(|&i| snap.tracks[i].clone()).context("song not found")?
+        };
+        let duration = Some(track.duration).filter(|d| *d > 1.0);
+        Ok(find_online(&track.path, &artist, &title, duration))
+    })
 }
 
 pub struct TrackLookup {
@@ -604,7 +778,8 @@ pub struct TrackLookup {
     pub found: crate::lookup::OnlineTags,
 }
 
-/// Reads a song's tags and looks it up online by its band and title.
+/// Reads a song's tags, recognises it by its sound and looks it up online (by its band and
+/// title if it wasn't recognised).
 pub fn lookup_track(core: &Arc<Core>, id: i64) -> Res<TrackLookup> {
     let core = core.clone();
     blocking(move || {
@@ -616,7 +791,7 @@ pub fn lookup_track(core: &Arc<Core>, id: i64) -> Res<TrackLookup> {
         let info = tags::read_info(Path::new(&track.path), ffprobe.as_deref());
         let artist = if track.band.is_empty() { track.tag_artist.clone().unwrap_or_default() } else { track.band.clone() };
         let duration = Some(track.duration).filter(|d| *d > 1.0);
-        let found = crate::lookup::lookup(&artist, &track.title, duration);
+        let found = find_online(&track.path, &artist, &track.title, duration);
         Ok(TrackLookup { info, cover_writable: tags::lofty_writable(&track.ext), found })
     })
 }

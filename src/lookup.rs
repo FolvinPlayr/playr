@@ -1,7 +1,11 @@
-//! Looks a song's details up online (MusicBrainz, Apple Music, Deezer, YouTube Music) and keeps
-//! only what at least two of those services agree on.
+//! Looks a song's details up online (MusicBrainz, Apple Music, Deezer, YouTube Music). What at
+//! least two of those services agree on is confirmed; what only one of them has (and no other
+//! contradicts) is kept too, marked unconfirmed, for the user to accept or not. A song
+//! recognised by its sound (Shazam) is searched for under the name Shazam gives it, and Shazam
+//! counts towards its title and artist.
 
 use crate::model::norm;
+use crate::shazam::Heard;
 use crate::youtube;
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -15,6 +19,7 @@ pub enum Source {
     Apple,
     Deezer,
     YouTube,
+    Shazam,
 }
 
 impl Source {
@@ -24,6 +29,7 @@ impl Source {
             Source::Apple => "Apple Music",
             Source::Deezer => "Deezer",
             Source::YouTube => "YouTube Music",
+            Source::Shazam => "Shazam",
         }
     }
 }
@@ -36,9 +42,18 @@ pub struct Found {
 }
 
 impl Found {
+    /// At least two services agree on it.
+    pub fn confirmed(&self) -> bool {
+        self.sources.len() >= 2
+    }
+
     pub fn sources_text(&self) -> String {
         let names: Vec<&str> = self.sources.iter().map(|s| s.name()).collect();
-        format!("Confirmed by {}", names.join(", "))
+        if self.confirmed() {
+            format!("Confirmed by {}", names.join(", "))
+        } else {
+            format!("Only {} has this, so it isn't confirmed", names.join(", "))
+        }
     }
 }
 
@@ -51,12 +66,16 @@ pub struct OnlineTags {
     pub genre: Option<Found>,
     pub year: Option<Found>,
     pub track: Option<Found>,
-    /// Full-size cover of the matched album.
-    pub cover: Option<String>,
+    /// Full-size cover of the matched album (confirmed when the album is).
+    pub cover: Option<Found>,
     /// Services that answered.
     pub asked: Vec<Source>,
     /// Services that have this song.
     pub matched: Vec<Source>,
+    /// What the song was recognised as by its sound, if it was.
+    pub heard: Option<Heard>,
+    /// Why it couldn't be listened to (unreadable file, Shazam unreachable).
+    pub listen_error: Option<String>,
 }
 
 impl OnlineTags {
@@ -72,6 +91,13 @@ impl OnlineTags {
             "track" => self.track.as_ref(),
             _ => None,
         }
+    }
+
+    /// Services that have the details nobody else confirmed.
+    pub fn unconfirmed_sources(&self) -> Vec<Source> {
+        let fields = [&self.title, &self.artist, &self.album, &self.album_artist, &self.genre, &self.year, &self.track, &self.cover];
+        let all: BTreeSet<Source> = fields.iter().filter_map(|f| f.as_ref()).filter(|f| !f.confirmed()).flat_map(|f| f.sources.iter().copied()).collect();
+        all.into_iter().collect()
     }
 
     /// What to tell the user when nothing could be filled.
@@ -163,14 +189,14 @@ fn split_extras(s: &str) -> (String, Vec<String>) {
 }
 
 /// Matching key of a song title, and whether it's a live/remix/… version.
-fn title_key(s: &str) -> (String, bool) {
+pub(crate) fn title_key(s: &str) -> (String, bool) {
     let (base, extras) = split_extras(s);
     let variant = extras.iter().any(|e| has_any(&words(e), VARIANT_WORDS));
     (words(&base).concat(), variant)
 }
 
 /// Removes upload/edition noise ("(Official Video)", "- 2015 Remaster") but keeps the rest.
-fn clean_display(s: &str) -> String {
+pub(crate) fn clean_display(s: &str) -> String {
     let (base, extras) = split_extras(s);
     let mut out = base;
     for e in extras {
@@ -208,7 +234,7 @@ fn is_compilation_name(album: &str) -> bool {
 }
 
 /// Full and primary ("A feat. B" → "A") keys of an artist name.
-fn artist_keys(s: &str) -> (String, String) {
+pub(crate) fn artist_keys(s: &str) -> (String, String) {
     let ws = words(s);
     let strip_the = |ws: &[String]| -> String {
         let ws = if ws.first().is_some_and(|w| w == "the") && ws.len() > 1 { &ws[1..] } else { ws };
@@ -220,7 +246,7 @@ fn artist_keys(s: &str) -> (String, String) {
     (strip_the(&ws), strip_the(&pw[..cut]))
 }
 
-fn same_artist(a: &str, b: &str) -> bool {
+pub(crate) fn same_artist(a: &str, b: &str) -> bool {
     let (af, ap) = artist_keys(a);
     let (bf, bp) = artist_keys(b);
     !af.is_empty() && (af == bf || ap == bp || af == bp || ap == bf)
@@ -293,7 +319,7 @@ fn get_json(url: &str, query: &[(&str, &str)], user_agent: Option<&str>) -> Resu
 }
 
 /// Keeps requests to one service at least `gap` apart (they ban clients that go faster).
-fn throttle(slot: &Mutex<Option<Instant>>, gap: Duration) {
+pub(crate) fn throttle(slot: &Mutex<Option<Instant>>, gap: Duration) {
     let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = *last {
         let wait = gap.saturating_sub(t.elapsed());
@@ -306,6 +332,7 @@ fn throttle(slot: &Mutex<Option<Instant>>, gap: Duration) {
 
 static MB_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static APPLE_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+static YTM_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// MusicBrainz search sheds load ("503, retry later") in bursts, so back off a little longer
 /// each time.
@@ -480,8 +507,16 @@ fn deezer(query: &str, keep: &dyn Fn(&Cand) -> bool) -> Option<Vec<Cand>> {
     Some(out.into_iter().map(|(c, _, _)| c).collect())
 }
 
+/// A YouTube Music song search that keeps a second between searches: bursts of them (batch
+/// lookups, matching a playlist for export) make YouTube distrust the network, and then it
+/// wants a sign-in before playing anything.
+pub(crate) fn youtube_music_search(query: &str) -> Result<Vec<youtube::SearchResult>> {
+    throttle(&YTM_LAST, Duration::from_millis(1000));
+    youtube::search(query, "song", None)
+}
+
 fn youtube_music(query: &str) -> Option<Vec<Cand>> {
-    let results = youtube::search(query, "song", None).ok()?;
+    let results = youtube_music_search(query).ok()?;
     Some(
         results
             .into_iter()
@@ -501,7 +536,8 @@ fn youtube_music(query: &str) -> Option<Vec<Cand>> {
 // ---------------------------------------------------------------------------------------------
 // Cross-checking
 
-/// Picks the value most services agree on (at least two, and no tie).
+/// Picks the value most services agree on (no tie). Backed by one service only, it's returned
+/// unconfirmed, but only if no other service gives a different value.
 fn vote(values: &[(Source, String)], key: impl Fn(&str) -> String) -> Option<Found> {
     let mut groups: HashMap<String, Vec<(Source, &str)>> = HashMap::new();
     for (s, v) in values {
@@ -515,7 +551,7 @@ fn vote(values: &[(Source, String)], key: impl Fn(&str) -> String) -> Option<Fou
     ranked.sort_by_key(|g| std::cmp::Reverse(count(g)));
     let best = ranked.first()?;
     let n = count(best);
-    if n < 2 || ranked.get(1).is_some_and(|g| count(g) == n) {
+    if ranked.get(1).is_some_and(|g| count(g) == n) {
         return None;
     }
     // The spelling most of them use; on a tie, the most careful service's.
@@ -534,7 +570,8 @@ fn vote(values: &[(Source, String)], key: impl Fn(&str) -> String) -> Option<Fou
 }
 
 /// Genres are named loosely ("Metal" / "Heavy Metal" / "power metal"), so a genre counts as
-/// confirmed by every service that lists it or a more specific form of it.
+/// confirmed by every service that lists it or a more specific form of it. If only one service
+/// lists genres at all, its first one is returned unconfirmed.
 fn vote_genre(lists: &[(Source, Vec<String>)]) -> Option<Found> {
     let mut best: Option<(usize, usize, Source, String, Vec<Source>)> = None;
     for (src, list) in lists {
@@ -564,19 +601,27 @@ fn vote_genre(lists: &[(Source, Vec<String>)]) -> Option<Found> {
         }
     }
     let (n, _, _, value, sources) = best?;
-    (n >= 2).then(|| Found { value: title_case_if_lower(&value), sources })
+    if n >= 2 {
+        return Some(Found { value: title_case_if_lower(&value), sources });
+    }
+    match lists {
+        [(src, list)] => Some(Found { value: title_case_if_lower(list.first()?), sources: vec![*src] }),
+        _ => None,
+    }
 }
 
 /// For numbers a service may list several of (one per edition of an album): the one most
 /// services list wins; on a tie MusicBrainz's (hand-checked data), then the smallest (the
-/// original release). At least two services must list it.
+/// original release). At least two services must list it, or else it's returned unconfirmed if
+/// it's the only service that lists any.
 fn vote_sets(sets: &[(Source, BTreeSet<i64>)]) -> Option<Found> {
     let all: BTreeSet<i64> = sets.iter().flat_map(|(_, s)| s.iter().copied()).collect();
     let (sources, value) = all
         .into_iter()
         .map(|v| (sets.iter().filter(|(_, s)| s.contains(&v)).map(|(src, _)| *src).collect::<BTreeSet<_>>(), v))
         .max_by_key(|(b, v)| (b.len(), b.contains(&Source::MusicBrainz), std::cmp::Reverse(*v)))?;
-    (sources.len() >= 2).then(|| Found { value: value.to_string(), sources: sources.into_iter().collect() })
+    let givers = sets.iter().filter(|(_, s)| !s.is_empty()).count();
+    (sources.len() >= 2 || givers == 1).then(|| Found { value: value.to_string(), sources: sources.into_iter().collect() })
 }
 
 fn title_case_if_lower(s: &str) -> String {
@@ -587,17 +632,23 @@ fn title_case_if_lower(s: &str) -> String {
     }
 }
 
-fn duration_close(a: f64, b: f64) -> bool {
+pub(crate) fn duration_close(a: f64, b: f64) -> bool {
     (a - b).abs() <= (a * 0.025).max(5.0)
 }
 
-/// Looks the song up everywhere and returns what's confirmed by at least two services.
-/// `duration` (seconds) helps pick the right recording.
-pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
+/// Looks the song up everywhere and returns what's confirmed by at least two services, plus
+/// what only one has and none contradicts (unconfirmed). `duration` (seconds) helps pick the
+/// right recording. With `heard`, the song is searched for
+/// under the name Shazam recognised it as, and `artist` and `title` are ignored.
+pub fn lookup(artist: &str, title: &str, duration: Option<f64>, heard: Option<Heard>) -> OnlineTags {
     let mut result = OnlineTags::default();
-    let artist = artist.trim();
+    let (artist, title) = match &heard {
+        Some(h) => (h.artist.trim(), h.title.as_str()),
+        None => (artist.trim(), title),
+    };
     let (want_title, want_variant) = title_key(title);
     if want_title.is_empty() {
+        result.heard = heard;
         return result;
     }
     // Search with the bare title, plus the version word if it's e.g. a live recording.
@@ -648,7 +699,8 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
         }
     }
 
-    // No artist to go by: the services have to agree on who it is first.
+    // No artist to go by: the services have to agree on who it is first (or only one of them
+    // knows a song of that name, and everything it says stays unconfirmed).
     if artist.is_empty() {
         // Each service's top hit: they all rank the best-known song of that name first.
         let names: Vec<(Source, String)> = per_source.iter().map(|(s, l)| (*s, l[0].artist.clone())).collect();
@@ -662,7 +714,22 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
         per_source.retain(|(_, l)| !l.is_empty());
     }
     result.matched = per_source.iter().map(|(s, _)| *s).collect();
-    if per_source.len() < 2 {
+    if heard.is_some() {
+        result.asked.push(Source::Shazam);
+        result.matched.push(Source::Shazam);
+    }
+    if per_source.is_empty() {
+        // Only Shazam knows the song: nothing to confirm its details with.
+        if let Some(h) = &heard {
+            let only = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty()).map(|value| Found { value, sources: vec![Source::Shazam] });
+            result.title = only(&clean_display(&h.title));
+            result.artist = only(&h.artist);
+            result.album = h.album.as_deref().and_then(|a| only(&album_display(a)));
+            result.year = h.year.and_then(|y| only(&y.to_string()));
+            result.genre = h.genre.as_deref().and_then(|g| only(&title_case_if_lower(g)));
+            result.cover = h.cover.as_deref().and_then(only);
+        }
+        result.heard = heard;
         return result;
     }
 
@@ -708,7 +775,16 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
         let year = g.years.iter().flat_map(|(_, y)| y.iter().copied()).min().unwrap_or(9999);
         (kind, std::cmp::Reverse(g.best.len()), year)
     };
-    let chosen = groups.values().filter(|g| g.best.len() >= 2).min_by_key(|g| group_rank(g));
+    let chosen = groups.values().filter(|g| g.best.len() >= 2).min_by_key(|g| group_rank(g)).or_else(|| {
+        // No album two services share. If only one service names any album, its best one is
+        // offered (unconfirmed); services naming different albums disagree.
+        let namers: BTreeSet<Source> = groups.values().flat_map(|g| g.best.iter().map(|(s, _)| *s)).collect();
+        if namers.len() == 1 {
+            groups.values().min_by_key(|g| group_rank(g))
+        } else {
+            None
+        }
+    });
 
     // Each service's best version of the song: on the chosen album if it has it there.
     let best: Vec<(Source, Cand)> = per_source
@@ -719,9 +795,15 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
         })
         .collect();
 
-    let titles: Vec<(Source, String)> = best.iter().map(|(s, c)| (*s, clean_display(&c.title))).collect();
+    // Shazam's album details come from Apple's catalogue, so it only vouches for who and what
+    // the song is.
+    let mut titles: Vec<(Source, String)> = best.iter().map(|(s, c)| (*s, clean_display(&c.title))).collect();
+    let mut artists: Vec<(Source, String)> = best.iter().map(|(s, c)| (*s, c.artist.clone())).collect();
+    if let Some(h) = &heard {
+        titles.push((Source::Shazam, clean_display(&h.title)));
+        artists.push((Source::Shazam, h.artist.clone()));
+    }
     result.title = vote(&titles, |t| title_key(t).0);
-    let artists: Vec<(Source, String)> = best.iter().map(|(s, c)| (*s, c.artist.clone())).collect();
     result.artist = vote(&artists, |a| artist_keys(a).0);
 
     if let Some(g) = chosen {
@@ -734,7 +816,8 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
         for pref in [Source::Apple, Source::Deezer, Source::YouTube] {
             if let Some(url) = g.best.iter().find(|(s, _)| *s == pref).and_then(|(_, c)| c.cover.clone()) {
                 if url.starts_with("https://") {
-                    result.cover = Some(url);
+                    let sources = result.album.as_ref().map(|a| a.sources.clone()).unwrap_or_else(|| vec![pref]);
+                    result.cover = Some(Found { value: url, sources });
                     break;
                 }
             }
@@ -742,6 +825,7 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>) -> OnlineTags {
     }
     let genres: Vec<(Source, Vec<String>)> = best.iter().filter(|(_, c)| !c.genres.is_empty()).map(|(s, c)| (*s, c.genres.clone())).collect();
     result.genre = vote_genre(&genres);
+    result.heard = heard;
     result
 }
 
@@ -780,6 +864,9 @@ mod tests {
         assert_eq!(f.sources, vec![Source::MusicBrainz, Source::Deezer]);
         let tie = vec![(Source::Apple, "1".to_string()), (Source::Deezer, "2".into())];
         assert!(vote(&tie, |y| y.to_string()).is_none());
+        // One service alone: offered, but not confirmed.
+        let lone = vote(&[(Source::Deezer, "2015".to_string())], |y| y.to_string()).unwrap();
+        assert!(!lone.confirmed());
         let g = vec![
             (Source::Apple, vec!["Metal".to_string()]),
             (Source::Deezer, vec!["Metal".to_string()]),
@@ -793,6 +880,15 @@ mod tests {
             (Source::Deezer, BTreeSet::from([2014, 2015])),
         ];
         assert_eq!(vote_sets(&years).unwrap().value, "2015");
+        // Two services, different years: they disagree, so neither is offered.
+        let split = vec![(Source::Apple, BTreeSet::from([2014])), (Source::Deezer, BTreeSet::from([2015]))];
+        assert!(vote_sets(&split).is_none());
+        // Only one service has a year: its earliest, unconfirmed.
+        let one = vec![(Source::Apple, BTreeSet::new()), (Source::Deezer, BTreeSet::from([2015, 2014]))];
+        let y = vote_sets(&one).unwrap();
+        assert_eq!((y.value.as_str(), y.confirmed()), ("2014", false));
+        let g = vote_genre(&[(Source::MusicBrainz, vec!["Power Metal".to_string(), "Metal".to_string()])]).unwrap();
+        assert_eq!((g.value.as_str(), g.confirmed()), ("Power Metal", false));
     }
 
     /// Asks the real services: `cargo test live_lookup -- --ignored --nocapture`
@@ -806,11 +902,11 @@ mod tests {
             ("", "Painkiller", None),
             ("SABATON", "primo victoria (official video)", None),
         ] {
-            let r = lookup(a, t, d);
+            let r = lookup(a, t, d, None);
             println!("== {a} / {t}: asked {:?}, matched {:?}", r.asked, r.matched);
             for k in ["title", "artist", "album", "albumArtist", "genre", "year", "track"] {
                 if let Some(f) = r.field(k) {
-                    println!("   {k:12} {:40} {:?}", f.value, f.sources);
+                    println!("   {k:12} {:40} {:?}{}", f.value, f.sources, if f.confirmed() { "" } else { "  (unconfirmed)" });
                 }
             }
             println!("   cover {:?}", r.cover);

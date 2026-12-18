@@ -69,6 +69,8 @@ pub enum Ctx {
     Mix { keys: Vec<String> },
     Selection,
     Online,
+    /// A playlist imported from YouTube.
+    YouTube { id: i64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +95,7 @@ impl Context {
             Ctx::Mix { keys } => format!("mix:{}", keys.join(",")),
             Ctx::Selection => "selection:".into(),
             Ctx::Online => "online:".into(),
+            Ctx::YouTube { id } => format!("youtube:{id}"),
         }
     }
 }
@@ -454,7 +457,14 @@ impl Player {
                             self.engine_token = self.engine.load(source, start, play);
                             self.status = if play { Status::Playing } else { Status::Paused };
                         }
-                        Err(e) => self.failed(format!("Couldn't load from YouTube Music: {e}")),
+                        Err(e) => {
+                            self.failed(format!("Couldn't load from YouTube Music: {e}"));
+                            // Asking YouTube for song after song would only deepen its distrust.
+                            let next_online = self.index.and_then(|i| self.queue.get(i + 1)).is_some_and(|q| matches!(q.item, Item::Online(_)));
+                            if youtube::is_bot_check(&e) && next_online {
+                                self.retry = None;
+                            }
+                        }
                     }
                 }
             }

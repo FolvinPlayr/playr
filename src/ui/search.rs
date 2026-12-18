@@ -1,16 +1,25 @@
 //! Top bar (back, YouTube Music search, downloads) and the search results popup.
 
-use super::actions::Action;
+use super::actions::{copy_link, plural, Action};
 use super::images::ImgKey;
 use super::theme;
 use super::widgets::{self, icon_button};
-use super::App;
+use super::{App, Route};
 use crate::api;
 use crate::player::{Item, OnlineItem};
-use crate::youtube::SearchResult;
+use crate::youtube::{PlaylistResult, SearchResult};
+use crate::ytplaylists;
 use egui::{FontId, Pos2, Rect, RichText, Sense, Vec2};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Tab {
+    #[default]
+    Songs,
+    Videos,
+    Playlists,
+}
 
 #[derive(Default)]
 pub struct Search {
@@ -18,16 +27,29 @@ pub struct Search {
     sent: String,
     typed_at: Option<Instant>,
     results: Vec<SearchResult>,
+    playlists: Vec<PlaylistResult>,
     loading: bool,
     error: Option<String>,
     pub open: bool,
     pub focus: bool,
     seq: u64,
-    videos: bool,
+    tab: Tab,
     selected: usize,
     field: Option<Rect>,
     prepared: HashSet<String>,
     hover: Option<(String, Instant)>,
+    /// Playlists being imported (their YouTube IDs).
+    importing: HashSet<String>,
+}
+
+impl Search {
+    fn count(&self) -> usize {
+        if self.tab == Tab::Playlists {
+            self.playlists.len()
+        } else {
+            self.results.len()
+        }
+    }
 }
 
 fn online(r: &SearchResult) -> OnlineItem {
@@ -53,13 +75,32 @@ fn run_search(app: &mut App) {
     let seq = app.search.seq;
     app.search.loading = true;
     app.search.error = None;
-    let kind = if app.search.videos { "video" } else { "song" };
+    if app.search.tab == Tab::Playlists {
+        app.spawn(move || api::yt_search_playlists(q), move |app, r| {
+            if seq != app.search.seq {
+                return;
+            }
+            app.search.loading = false;
+            app.search.selected = 0;
+            app.search.results.clear();
+            match r {
+                Ok(list) => app.search.playlists = list,
+                Err(e) => {
+                    app.search.playlists.clear();
+                    app.search.error = Some(e);
+                }
+            }
+        });
+        return;
+    }
+    let kind = if app.search.tab == Tab::Videos { "video" } else { "song" };
     app.spawn_core(move |core| api::yt_search(core, q, Some(kind.to_string())), move |app, r| {
         if seq != app.search.seq {
             return;
         }
         app.search.loading = false;
         app.search.selected = 0;
+        app.search.playlists.clear();
         match r {
             Ok(list) => app.search.results = list,
             Err(e) => {
@@ -70,7 +111,59 @@ fn run_search(app: &mut App) {
     });
 }
 
+/// Shows the Playlists tab and puts the cursor in the search field.
+pub fn find_playlists(app: &mut App) {
+    let switched = app.search.tab != Tab::Playlists;
+    app.search.tab = Tab::Playlists;
+    app.search.focus = true;
+    app.search.open = !app.search.query.trim().is_empty();
+    if switched && app.search.open {
+        run_search(app);
+    }
+}
+
+fn imported(app: &App, list_id: &str) -> Option<i64> {
+    app.lib.snap.yt_playlists.iter().find(|p| p.source_id == list_id).map(|p| p.id)
+}
+
+/// The playlist's own page in Playr: opens it when it's imported already, imports it otherwise.
+fn pick_playlist(app: &mut App, p: &PlaylistResult) {
+    if let Some(id) = imported(app, &p.list_id) {
+        app.search.open = false;
+        app.go(Route::YtPlaylist(id));
+        return;
+    }
+    if !app.search.importing.insert(p.list_id.clone()) {
+        return;
+    }
+    let (list_id, title) = (p.list_id.clone(), p.title.clone());
+    let link = list_id.clone();
+    app.spawn_core(move |core| api::yt_import(core, link), move |app, r| {
+        app.search.importing.remove(&list_id);
+        match r {
+            Ok(imp) => {
+                app.toasts.success(if imp.refreshed {
+                    format!("“{}” was already here — {} from YouTube", imp.name, plural(imp.songs, "new song"))
+                } else {
+                    format!("Imported “{}” — {}", imp.name, plural(imp.songs, "song"))
+                });
+                // Still looking at the results and not waiting on another one: go there.
+                if app.search.open && app.search.importing.is_empty() {
+                    app.search.open = false;
+                    app.go(Route::YtPlaylist(imp.id));
+                }
+            }
+            Err(e) => app.toasts.error(format!("Couldn't import “{title}”: {e}")),
+        }
+    });
+}
+
 pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
+    // YouTube playlists were switched off in Settings while their tab was showing.
+    if app.search.tab == Tab::Playlists && !app.settings.youtube_playlists {
+        app.search.tab = Tab::Songs;
+        run_search(app);
+    }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 2 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             let back = ui.add_enabled_ui(app.can_go_back(), |ui| icon_button(ui, "←", "Back (Alt+←)", 16.0, None)).inner;
@@ -99,8 +192,8 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             }
             if resp.has_focus() {
                 let (esc, up, down) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
-                if down && !app.search.results.is_empty() {
-                    app.search.selected = (app.search.selected + 1).min(app.search.results.len() - 1);
+                if down && app.search.count() > 0 {
+                    app.search.selected = (app.search.selected + 1).min(app.search.count() - 1);
                 }
                 if up {
                     app.search.selected = app.search.selected.saturating_sub(1);
@@ -110,10 +203,15 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             // Enter is handled after the field loses focus (egui moves focus on Enter).
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let shift = ui.input(|i| i.modifiers.shift);
-                if app.search.query.trim() != app.search.sent || app.search.results.is_empty() {
+                if app.search.query.trim() != app.search.sent || app.search.count() == 0 {
                     run_search(app);
                     app.search.open = true;
                     resp.request_focus();
+                } else if app.search.tab == Tab::Playlists {
+                    if let Some(p) = app.search.playlists.get(app.search.selected).cloned() {
+                        pick_playlist(app, &p);
+                        resp.request_focus();
+                    }
                 } else if let Some(r) = app.search.results.get(app.search.selected).cloned() {
                     let item = online(&r);
                     if shift {
@@ -168,10 +266,14 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("YOUTUBE MUSIC").size(10.5).color(theme::text_3()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let before = app.search.videos;
-                        ui.selectable_value(&mut app.search.videos, true, "Videos");
-                        ui.selectable_value(&mut app.search.videos, false, "Songs");
-                        if before != app.search.videos {
+                        let before = app.search.tab;
+                        if app.settings.youtube_playlists {
+                            ui.selectable_value(&mut app.search.tab, Tab::Playlists, "Playlists")
+                                .on_hover_text("Playlists people made on YouTube — click one to import it");
+                        }
+                        ui.selectable_value(&mut app.search.tab, Tab::Videos, "Videos");
+                        ui.selectable_value(&mut app.search.tab, Tab::Songs, "Songs");
+                        if before != app.search.tab {
                             run_search(app);
                         }
                     });
@@ -189,8 +291,12 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                 if let Some(e) = &app.search.error {
                     ui.colored_label(theme::bad(), e);
                 }
-                if !app.search.loading && app.search.results.is_empty() && app.search.error.is_none() && !app.search.sent.is_empty() {
+                if !app.search.loading && app.search.count() == 0 && app.search.error.is_none() && !app.search.sent.is_empty() {
                     ui.label(RichText::new("Nothing found.").color(theme::text_3()));
+                }
+                if app.search.tab == Tab::Playlists {
+                    playlist_rows(app, ui, width);
+                    return;
                 }
                 let results = app.search.results.clone();
                 let list_h = (results.len() as f32 * 48.0).min(460.0);
@@ -264,4 +370,62 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
     if clicked_outside && !area.response.context_menu_opened() && !ctx.any_popup_open() {
         app.search.open = false;
     }
+}
+
+fn playlist_rows(app: &mut App, ui: &mut egui::Ui, width: f32) {
+    let list = app.search.playlists.clone();
+    let accent = theme::accent(&app.settings.accent);
+    let list_h = (list.len() as f32 * 48.0).min(460.0);
+    egui::ScrollArea::vertical().id_salt("yt-playlists").min_scrolled_height(list_h).max_height(list_h).show(ui, |ui| {
+        for (i, p) in list.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::click());
+            let selected = i == app.search.selected;
+            if selected || resp.hovered() {
+                ui.painter().rect_filled(rect, 5, if selected { theme::surface_3() } else { theme::hover() });
+            }
+            let art = Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::splat(40.0));
+            widgets::image_or_placeholder(ui, &mut app.images, p.thumbnail.clone().map(ImgKey::Web), art, &p.title, 4);
+            let x = art.right() + 10.0;
+            let tr = Rect::from_min_max(Pos2::new(x, rect.top() + 5.0), Pos2::new(rect.right() - 110.0, rect.top() + 24.0));
+            widgets::clipped_text(ui, tr, &p.title, FontId::proportional(13.5), theme::text());
+            let sub = [p.author.as_str(), p.extra.as_deref().unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let sr = Rect::from_min_max(Pos2::new(x, rect.top() + 24.0), Pos2::new(rect.right() - 110.0, rect.bottom() - 4.0));
+            widgets::clipped_text(ui, sr, &sub, FontId::proportional(12.0), theme::text_3());
+            let done = imported(app, &p.list_id);
+            let busy = app.search.importing.contains(&p.list_id);
+            let right = Rect::from_min_max(Pos2::new(rect.right() - 106.0, rect.top()), Pos2::new(rect.right() - 8.0, rect.bottom()));
+            if busy {
+                let spin = Rect::from_center_size(Pos2::new(right.right() - 7.0, right.center().y), Vec2::splat(14.0));
+                egui::Spinner::new().size(14.0).paint_at(ui, spin);
+                let text = Rect::from_min_max(right.min, Pos2::new(spin.left() - 6.0, right.bottom()));
+                widgets::clipped_text_right(ui, text, "Importing…", FontId::proportional(12.0), theme::text_3());
+            } else if done.is_some() {
+                let pr = Rect::from_min_size(Pos2::new(right.right() - 60.0, right.center().y - 7.0), Vec2::new(60.0, 14.0));
+                ui.painter().rect_filled(pr, 6, theme::good().gamma_multiply(0.15));
+                ui.painter().text(pr.center(), egui::Align2::CENTER_CENTER, "IMPORTED", FontId::proportional(9.0), theme::good());
+            } else if selected || resp.hovered() {
+                widgets::clipped_text_right(ui, right, "⬇ Import", FontId::proportional(12.5), accent.text);
+            }
+            if resp.clicked() && !busy {
+                pick_playlist(app, p);
+            }
+            let hint = match (done, busy) {
+                (_, true) => "Importing…",
+                (Some(_), _) => "Already imported — click to open it",
+                _ => "Click to import · right-click for more",
+            };
+            let p2 = p.clone();
+            resp.on_hover_text(hint).context_menu(|ui| {
+                let label = if done.is_some() { "▶  Open in Playr" } else { "⬇  Import" };
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    pick_playlist(app, &p2);
+                    ui.close();
+                }
+                if ui.button("📋  Copy link").clicked() {
+                    copy_link(app, ui, ytplaylists::playlist_url(&p2.list_id));
+                    ui.close();
+                }
+            });
+        }
+    });
 }

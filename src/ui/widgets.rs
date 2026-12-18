@@ -41,7 +41,8 @@ pub fn fmt_ago(ts: i64) -> String {
         i64::MIN..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", d / 60),
         3600..=86_399 => format!("{} h ago", d / 3600),
-        86_400..=604_799 => format!("{} days ago", d / 86_400),
+        86_400..=172_799 => "1 day ago".into(),
+        172_800..=604_799 => format!("{} days ago", d / 86_400),
         _ => fmt_date(ts),
     }
 }
@@ -188,7 +189,7 @@ pub fn paint_ink_centered(ui: &Ui, galley: std::sync::Arc<egui::Galley>, center:
     ui.painter().galley(pos, galley, color);
 }
 
-/// A small rounded label ("LIVE", "IN LIBRARY", "WEBM").
+/// A small rounded label ("LOCAL", "IN LIBRARY", "WEBM").
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(10.0), color);
     let size = galley.size() + Vec2::new(10.0, 4.0);

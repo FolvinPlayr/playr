@@ -12,9 +12,10 @@ use crate::player::{Context, Ctx};
 use egui::{RichText, Ui, Vec2};
 use std::cmp::Ordering;
 
-pub const SORTS: [(&str, &str); 9] = [
+pub const SORTS: [(&str, &str); 10] = [
     ("band", "Band A–Z"),
     ("title", "Title A–Z"),
+    ("album", "Album A–Z"),
     ("rating", "Highest rated"),
     ("listens", "Most played"),
     ("skips", "Most skipped"),
@@ -39,11 +40,16 @@ fn natural(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
+fn album(t: &TrackOut) -> Option<&str> {
+    t.album.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn cmp(key: &str, a: &TrackOut, b: &TrackOut) -> Ordering {
     let by_band = || (a.band_key.is_empty()).cmp(&b.band_key.is_empty()).then_with(|| natural(&a.band, &b.band));
     let by_title = || natural(&a.title, &b.title);
     match key {
         "title" => by_title().then_with(by_band),
+        "album" => natural(album(a).unwrap_or(""), album(b).unwrap_or("")).then_with(by_band).then_with(by_title),
         "rating" => b.stats.rating.total_cmp(&a.stats.rating).then(b.stats.listens.cmp(&a.stats.listens)),
         "listens" => b.stats.listens.cmp(&a.stats.listens).then(b.stats.listen_time.total_cmp(&a.stats.listen_time)),
         "skips" => b.stats.skips.cmp(&a.stats.skips).then(a.stats.rating.total_cmp(&b.stats.rating)),
@@ -114,13 +120,12 @@ fn refresh(app: &mut App, route: &Route) {
         rows.retain(|&i| app.lib.search.get(i).is_some_and(|s| s.contains(&q)));
     }
     let tracks = app.lib.tracks();
+    // Songs without an album stay at the bottom whichever way albums are sorted.
+    let blank = |t: &TrackOut| sort.0 == "album" && album(t).is_none();
     rows.sort_by(|&a, &b| {
-        let o = cmp(&sort.0, &tracks[a], &tracks[b]);
-        if sort.1 {
-            o.reverse()
-        } else {
-            o
-        }
+        let (a, b) = (&tracks[a], &tracks[b]);
+        let o = cmp(&sort.0, a, b);
+        blank(a).cmp(&blank(b)).then(if sort.1 { o.reverse() } else { o })
     });
     // Keep the selection on songs that are still listed.
     let present: std::collections::HashSet<i64> = rows.iter().map(|&i| tracks[i].id).collect();
@@ -269,7 +274,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(kicker).size(10.5).color(theme::text_3()).strong());
                 if matches!(route, Route::Playlist(_)) {
-                    widgets::pill(ui, "LIVE", theme::good()).on_hover_text("Updates by itself when files are added or deleted");
+                    widgets::pill(ui, "LOCAL", theme::good()).on_hover_text("Songs from folders on this PC — updates by itself when files are added or deleted");
                 }
             });
             ui.label(RichText::new(title).size(24.0).strong());

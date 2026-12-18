@@ -7,7 +7,7 @@ mod ffmpeg;
 mod http;
 mod output;
 
-pub use decoder::Source;
+pub use decoder::{read_clip, Source};
 pub use http::StreamInfo;
 
 use parking_lot::Mutex;

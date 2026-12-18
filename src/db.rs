@@ -102,6 +102,59 @@ fn migrate(conn: &Connection) -> Result<()> {
              PRAGMA user_version = 3;",
         )?;
     }
+    if version < 4 {
+        // Playlists imported from YouTube (their songs stream, or play from your own file), and
+        // which folder playlists went to which YouTube playlist (so exporting again only adds
+        // what's new; video_id NULL = the user left that song out).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS yt_playlists (
+                 id           INTEGER PRIMARY KEY,
+                 name         TEXT    NOT NULL,
+                 source_id    TEXT    NOT NULL,
+                 created_at   INTEGER NOT NULL,
+                 refreshed_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS yt_playlist_items (
+                 playlist_id     INTEGER NOT NULL REFERENCES yt_playlists(id) ON DELETE CASCADE,
+                 position        INTEGER NOT NULL,
+                 video_id        TEXT    NOT NULL,
+                 title           TEXT    NOT NULL,
+                 artist          TEXT    NOT NULL,
+                 album           TEXT,
+                 duration        REAL,
+                 thumbnail       TEXT,
+                 thumbnail_large TEXT,
+                 PRIMARY KEY (playlist_id, video_id)
+             );
+             CREATE TABLE IF NOT EXISTS yt_exports (
+                 playlist_id    INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+                 yt_playlist_id TEXT    NOT NULL,
+                 title          TEXT    NOT NULL,
+                 exported_at    INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS yt_export_items (
+                 playlist_id INTEGER NOT NULL REFERENCES yt_exports(playlist_id) ON DELETE CASCADE,
+                 track_id    INTEGER NOT NULL,
+                 video_id    TEXT,
+                 PRIMARY KEY (playlist_id, track_id)
+             );
+             PRAGMA user_version = 4;",
+        )?;
+    }
+    if version < 5 {
+        // YouTube playlists stay in sync. source_name: the name YouTube gives it (Playr's
+        // follows it unless renamed in Playr); editable: yours on YouTube, so changes made in
+        // Playr go there too (NULL = not known yet); set_video_id: the song's entry in the
+        // playlist, needed to take it out; note: why the last export sync held something back.
+        conn.execute_batch(
+            "ALTER TABLE yt_playlists ADD COLUMN source_name TEXT;
+             ALTER TABLE yt_playlists ADD COLUMN editable INTEGER;
+             ALTER TABLE yt_playlists ADD COLUMN sync_error TEXT;
+             ALTER TABLE yt_playlist_items ADD COLUMN set_video_id TEXT;
+             ALTER TABLE yt_exports ADD COLUMN note TEXT;
+             PRAGMA user_version = 5;",
+        )?;
+    }
     Ok(())
 }
 

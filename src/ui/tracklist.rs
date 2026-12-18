@@ -211,6 +211,7 @@ fn sort_key(col: Col) -> Option<&'static str> {
     match col {
         Col::Title => Some("title"),
         Col::Band => Some("band"),
+        Col::Album => Some("album"),
         Col::Rating => Some("rating"),
         Col::Plays => Some("listens"),
         Col::Time => Some("length"),
@@ -326,7 +327,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                 let clip = ui.clip_rect();
                 if !clip.x_range().contains(p.x) {
                     // Dragged out of the list (towards the queue): carry what's selected.
-                    app.song_drag = Some(list.selected_ids(app));
+                    app.song_drag = Some(actions::locals(&list.selected_ids(app)));
                     list.drag_from = None;
                 } else if p.y < clip.top() + 20.0 {
                     // Scroll when dragging past the edges.
@@ -424,7 +425,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                     if !selected {
                         list.select(app, row, mods.ctrl, false);
                     }
-                    app.song_drag = Some(list.selected_ids(app));
+                    app.song_drag = Some(actions::locals(&list.selected_ids(app)));
                 } else {
                     list.drag_from = Some(row);
                     list.drag_base = if mods.ctrl { list.selected.clone() } else { HashSet::new() };

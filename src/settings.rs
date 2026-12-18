@@ -25,6 +25,12 @@ pub struct Settings {
     /// Explicit tool locations (empty = find automatically).
     pub ytdlp_path: Option<String>,
     pub ffmpeg_path: Option<String>,
+    /// Browser (or cookies.txt file) whose YouTube sign-in yt-dlp borrows when YouTube asks
+    /// Playr to prove it isn't a bot, and to read private playlists. None = never sign in.
+    pub youtube_sign_in: Option<String>,
+    /// Playlists from YouTube: imported ones in the sidebar, the search's Playlists tab,
+    /// exporting, and keeping them in sync. Off hides all of it; nothing is deleted.
+    pub youtube_playlists: bool,
     /// Move the original to the recycle bin after converting to MP3.
     pub delete_original_after_convert: bool,
     /// Custom keyboard shortcuts: action id → key combos (empty = defaults).
@@ -49,6 +55,8 @@ impl Default for Settings {
             embed_cover: true,
             ytdlp_path: None,
             ffmpeg_path: None,
+            youtube_sign_in: None,
+            youtube_playlists: true,
             delete_original_after_convert: true,
             keybinds: Default::default(),
             skin: "default".into(),

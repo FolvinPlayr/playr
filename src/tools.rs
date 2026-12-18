@@ -3,6 +3,8 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct Tools {
@@ -117,6 +119,22 @@ impl Tools {
             },
         ]
     }
+}
+
+static LAST_YTDLP_UPDATE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Runs `yt-dlp -U` at most every few hours; true when a newer version got installed.
+/// (Installs from a package manager just say to update through it, which is harmless.)
+pub fn update_ytdlp_now_and_then(ytdlp: &Path) -> bool {
+    let mut last = LAST_YTDLP_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(6 * 3600)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    command(ytdlp)
+        .arg("-U")
+        .output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Updated yt-dlp to"))
 }
 
 fn version(program: &Path, args: &[&str]) -> Option<String> {

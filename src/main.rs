@@ -17,6 +17,7 @@ mod model;
 mod naming;
 mod player;
 mod settings;
+mod shazam;
 mod stats;
 mod tags;
 mod tools;
@@ -24,6 +25,9 @@ mod ui;
 mod util;
 mod watcher;
 mod youtube;
+mod ytapi;
+mod ytplaylists;
+mod ytweb;
 
 use app_state::Core;
 

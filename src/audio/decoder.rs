@@ -7,7 +7,7 @@ use super::{AudioEvent, Cmd, Shared, Waker};
 use parking_lot::Mutex;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
@@ -274,6 +274,46 @@ fn open(source: &Source, start: f64, rate: u32, channels: usize) -> Result<(Read
             Err(e) => Err(if ffmpeg::FFMPEG.lock().is_some() { e } else { native_err }),
         },
     }
+}
+
+/// Decodes `secs` seconds of a song file from `start` on, mixed down to mono at `rate`.
+/// Used to recognise songs by their sound; doesn't touch playback.
+pub fn read_clip(path: &Path, start: f64, secs: f64, rate: u32) -> Result<Vec<f32>, String> {
+    let source = Source::File { path: path.to_path_buf(), duration: None };
+    let (mut reader, _, _) = open(&source, start, rate, 1)?;
+    let want = (secs * rate as f64) as usize;
+    let mut out = Vec::with_capacity(want + RESAMPLE_CHUNK);
+    match &mut reader {
+        Reader::Native(n) => {
+            let ch = n.channels;
+            let mut conv = Converter::new(n.rate, 1, rate, 1);
+            let mut mono = Vec::new();
+            while out.len() < want {
+                let block = match n.next_block() {
+                    Ok(Some(b)) => b,
+                    Ok(None) => break,
+                    Err(e) if out.is_empty() => return Err(e),
+                    Err(_) => break,
+                };
+                mono.clear();
+                mono.extend(block.chunks(ch).map(|f| f.iter().sum::<f32>() / f.len() as f32));
+                conv.push(&mono, &mut out);
+            }
+            if out.len() < want {
+                conv.finish(&mut out);
+            }
+        }
+        Reader::Ffmpeg(f) => {
+            while out.len() < want {
+                match f.next_block() {
+                    Some(block) => out.extend(block),
+                    None => break,
+                }
+            }
+        }
+    }
+    out.truncate(want);
+    Ok(out)
 }
 
 fn open_native(source: &Source) -> Result<Native, String> {

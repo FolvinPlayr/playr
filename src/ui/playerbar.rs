@@ -325,8 +325,8 @@ fn right_side(app: &mut App, ui: &mut Ui) {
     if app.song_drag.is_some() && ui.rect_contains_pointer(q_resp.rect) {
         ui.painter().rect_stroke(q_resp.rect.expand(2.0), 5, (2.0, accent.main), egui::StrokeKind::Inside);
         if ui.input(|i| i.pointer.any_released()) {
-            if let Some(ids) = app.song_drag.take() {
-                app.actions.push(Action::Enqueue(ids.into_iter().map(|id| Item::Local { id }).collect()));
+            if let Some(items) = app.song_drag.take() {
+                app.actions.push(Action::Enqueue(items));
             }
         }
     }
