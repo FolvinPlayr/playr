@@ -5,6 +5,7 @@
 mod decoder;
 mod ffmpeg;
 mod http;
+mod live;
 mod output;
 
 pub use decoder::{read_clip, Source};
@@ -19,6 +20,8 @@ use std::sync::Arc;
 
 /// Samples kept for the visualizer (mono, at the output rate).
 pub const VIZ_LEN: usize = 4096;
+/// Seconds of a live stream kept, to recognise the song on air.
+pub const RECENT_SECS: f64 = 12.0;
 
 /// State shared by the decoder thread, the sound card callback and the engine's owner.
 pub(crate) struct Shared {
@@ -43,6 +46,12 @@ pub(crate) struct Shared {
     pub loaded: bool,
     /// Bumped on every flush, so the decoder can drop samples decoded for the old position.
     pub gen: u64,
+    /// Stops the live stream that's playing, even while it waits on the network.
+    pub interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The song on air, when the live stream says.
+    pub live_title: Option<Arc<Mutex<Option<String>>>>,
+    /// The last `RECENT_SECS` heard (mono), kept while a live stream plays.
+    pub recent: Option<VecDeque<f32>>,
 }
 
 impl Shared {
@@ -56,6 +65,15 @@ impl Shared {
         self.consumed = 0;
         self.eof = false;
         self.gen += 1;
+    }
+
+    /// Stops the live stream (if one plays) and forgets its title and sound.
+    pub fn end_live(&mut self) {
+        if let Some(stop) = self.interrupt.take() {
+            stop();
+        }
+        self.live_title = None;
+        self.recent = None;
     }
 }
 
@@ -102,6 +120,9 @@ impl Engine {
             viz_pos: 0,
             loaded: false,
             gen: 0,
+            interrupt: None,
+            live_title: None,
+            recent: None,
         }));
         let events = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
@@ -121,6 +142,8 @@ impl Engine {
         let token = self.token.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut s = self.shared.lock();
+            // A radio waiting on the network would hold up the decoder: stop it now.
+            s.end_live();
             s.flush(start);
             s.duration = source.duration_hint();
             s.loaded = true;
@@ -151,6 +174,7 @@ impl Engine {
     pub fn stop(&self) {
         {
             let mut s = self.shared.lock();
+            s.end_live();
             s.playing = false;
             s.loaded = false;
             s.flush(0.0);
@@ -204,6 +228,25 @@ impl Engine {
         out[..b.len()].copy_from_slice(b);
         out[b.len()..].copy_from_slice(a);
         s.out_rate
+    }
+
+    /// The song on air, as the live stream playing says it.
+    pub fn live_title(&self) -> Option<String> {
+        let title = self.shared.lock().live_title.clone()?;
+        let t = title.lock().clone();
+        t
+    }
+
+    /// What was heard of the live stream lately (mono) and its sample rate.
+    pub fn recent_audio(&self) -> (Vec<f32>, u32) {
+        let s = self.shared.lock();
+        (s.recent.as_ref().map(|r| r.iter().copied().collect()).unwrap_or_default(), s.out_rate)
+    }
+
+    /// Seconds of a live stream heard so far (up to `RECENT_SECS`).
+    pub fn recent_secs(&self) -> f64 {
+        let s = self.shared.lock();
+        s.recent.as_ref().map_or(0.0, |r| r.len() as f64 / s.out_rate.max(1) as f64)
     }
 
     pub fn drain_events(&self) -> Vec<AudioEvent> {

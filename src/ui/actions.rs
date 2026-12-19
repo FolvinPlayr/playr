@@ -61,13 +61,39 @@ pub enum Action {
     YtRename(i64),
     YtRemove(i64),
     YtRemoveItems { id: i64, video_ids: Vec<String> },
+    /// Check the songs of a playlist made from Spotify that weren't found for sure.
+    SpotifyReview(i64),
+    /// Pick other songs for these, in a playlist made from Spotify.
+    SpotifyRecheck { id: i64, video_ids: Vec<String> },
+    /// Add songs to one of your YouTube playlists, on YouTube too.
+    YtAddSongs { id: i64, items: Vec<Item> },
+    /// Make a playlist by hand, with these songs (asks for its name).
+    MineNew(Vec<Item>),
+    MineAdd { id: i64, items: Vec<Item> },
+    MineRemoveItems { id: i64, items: Vec<Item> },
+    MineRename(i64),
+    MineRemove(i64),
     OpenUrl(String),
+    /// Mixes n' Radio: new mixes in place of the ones there are.
+    MixesRemake,
+    /// Look for a mix's new songs again.
+    MixFindAgain(String),
+    /// A radio slot clicked: play it (or pause it), or ask for its link when it's empty.
+    RadioSlot(usize),
+    RadioEdit(usize),
+    RadioRemove(usize),
+    PlayStation(crate::radio::Station),
+    /// The radio button: the last radio on, or the radio off (back to the queue from before).
+    RadioToggle,
+    /// "What's this song?" on the station playing.
+    RadioIdentify,
     // Confirmed versions of the destructive actions above.
     ResetStatsNow(Vec<i64>),
     DeleteNow(Vec<i64>),
     RemoveLibraryFolderNow(String),
     RemovePlaylistNow(i64),
     YtRemoveNow(i64),
+    MineRemoveNow(i64),
 }
 
 /// Title and band of a queue item, for display.
@@ -78,6 +104,7 @@ pub fn item_title(lib: &Library, item: &Item) -> (String, String) {
             None => ("Missing song".into(), String::new()),
         },
         Item::Online(o) => (o.title.clone(), o.artist.clone()),
+        Item::Station(s) => (s.name.clone(), s.kind_label().to_string()),
     }
 }
 
@@ -162,17 +189,58 @@ pub fn yt_playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         ui.close();
     }
     ui.separator();
-    let rename_tip = if pl.editable { "On YouTube too" } else { "Only in Playr (it's not your playlist on YouTube)" };
+    let (rename_tip, remove_tip) = match (pl.spotify(), pl.editable) {
+        (Some(_), _) => ("Only in Playr", "Only from Playr: it stays on Spotify, and songs you downloaded stay in your folders"),
+        (None, true) => ("On YouTube too", "Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders"),
+        (None, false) => ("Only in Playr (it's not your playlist on YouTube)", "Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders"),
+    };
     if ui.button("✏  Rename playlist…").on_hover_text(rename_tip).clicked() {
         app.actions.push(Action::YtRename(id));
         ui.close();
     }
     if ui
         .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
-        .on_hover_text("Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders")
+        .on_hover_text(remove_tip)
         .clicked()
     {
         app.actions.push(Action::YtRemove(id));
+        ui.close();
+    }
+}
+
+/// Right-click menu of a playlist made by hand.
+pub fn mine_menu(app: &mut App, ui: &mut Ui, id: i64) {
+    let lib = app.lib.clone();
+    let Some(pl) = lib.snap.my_playlist(id) else { return };
+    let ctx = Context::new(Ctx::Mine { id }, pl.name.clone());
+    let songs = super::mylist::play_items(&lib, &pl.items);
+    if !songs.is_empty() {
+        if ui.button("🔀  Shuffle").clicked() {
+            app.actions.push(Action::PlayItems { items: songs.clone(), start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
+            ui.close();
+        }
+        if ui.button("▶  Play in order").clicked() {
+            app.actions.push(Action::PlayItems { items: songs.clone(), start: None, shuffle: Some(false), ctx: Some(ctx) });
+            ui.close();
+        }
+        if ui.button("＋  Add to queue").clicked() {
+            app.toasts.info(format!("Added {} to the queue", plural(songs.len(), "song")));
+            app.actions.push(Action::Enqueue(songs));
+            ui.close();
+        }
+        ui.separator();
+    }
+    let missing = super::mylist::missing_online(&lib, &pl.items);
+    if !missing.is_empty() && ui.button(format!("⬇  Download {}…", plural(missing.len(), "song"))).on_hover_text("The online songs you don't have yet").clicked() {
+        app.actions.push(Action::YtDownload { label: pl.name.clone(), items: missing });
+        ui.close();
+    }
+    if ui.button("✏  Rename mix…").clicked() {
+        app.actions.push(Action::MineRename(id));
+        ui.close();
+    }
+    if ui.button(egui::RichText::new("✕  Remove mix").color(super::theme::bad())).on_hover_text("Your files stay").clicked() {
+        app.actions.push(Action::MineRemove(id));
         ui.close();
     }
 }
@@ -433,38 +501,36 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         app.actions.push(Action::RenamePlaylist(id));
         ui.close();
     }
-    if app.settings.youtube_playlists {
-        ui.separator();
-        match lib.snap.yt_exports.get(&id) {
-            Some(e) => {
-                ui.label(egui::RichText::new("⟳  Kept in sync with YouTube").size(12.0).color(super::theme::text_3()))
-                    .on_hover_text("Songs added to the folder go up by themselves when they're found for sure; songs gone from it come off");
-                if let Some(note) = &e.note {
-                    ui.add(egui::Label::new(egui::RichText::new(format!("⚠ {note}")).size(11.5).color(super::theme::warn())).wrap());
-                }
-                if e.pending > 0
-                    && ui
-                        .button(format!("▲  Songs not on YouTube yet ({})…", e.pending))
-                        .on_hover_text("The ones that weren't found for sure: check them and add them")
-                        .clicked()
-                {
-                    app.actions.push(Action::YtExport(id));
-                    ui.close();
-                }
-                if ui.button("📋  Copy YouTube link").on_hover_text("The playlist on YouTube it's kept in sync with").clicked() {
-                    copy_link(app, ui, crate::ytplaylists::playlist_url(&e.yt_playlist_id));
-                    ui.close();
-                }
-                if ui.button("Stop syncing to YouTube").on_hover_text("The playlist stays on YouTube as it is").clicked() {
-                    app.actions.push(Action::YtStopExport(id));
-                    ui.close();
-                }
+    ui.separator();
+    match lib.snap.yt_exports.get(&id) {
+        Some(e) => {
+            ui.label(egui::RichText::new("⟳  Kept in sync with YouTube").size(12.0).color(super::theme::text_3()))
+                .on_hover_text("Songs added to the folder go up by themselves when they're found for sure; songs gone from it come off");
+            if let Some(note) = &e.note {
+                ui.add(egui::Label::new(egui::RichText::new(format!("⚠ {note}")).size(11.5).color(super::theme::warn())).wrap());
             }
-            None => {
-                if ui.button("▲  Export to YouTube…").on_hover_text("Make a playlist of these songs on your YouTube account").clicked() {
-                    app.actions.push(Action::YtExport(id));
-                    ui.close();
-                }
+            if e.pending > 0
+                && ui
+                    .button(format!("▲  Songs not on YouTube yet ({})…", e.pending))
+                    .on_hover_text("The ones that weren't found for sure: check them and add them")
+                    .clicked()
+            {
+                app.actions.push(Action::YtExport(id));
+                ui.close();
+            }
+            if ui.button("📋  Copy YouTube link").on_hover_text("The playlist on YouTube it's kept in sync with").clicked() {
+                copy_link(app, ui, crate::ytplaylists::playlist_url(&e.yt_playlist_id));
+                ui.close();
+            }
+            if ui.button("Stop syncing to YouTube").on_hover_text("The playlist stays on YouTube as it is").clicked() {
+                app.actions.push(Action::YtStopExport(id));
+                ui.close();
+            }
+        }
+        None => {
+            if ui.button("▲  Export to YouTube…").on_hover_text("Make a playlist of these songs on your YouTube account").clicked() {
+                app.actions.push(Action::YtExport(id));
+                ui.close();
             }
         }
     }
@@ -560,8 +626,7 @@ pub fn apply(app: &mut App, action: Action) {
         Action::Reveal(path) => app.run(move |_| api::reveal_path(path), |_, _| {}),
         Action::OpenFolder(path) => app.run(move |_| api::open_folder(path), |_, _| {}),
         Action::Info(id) => super::dialogs::open_info(app, id),
-        Action::MergeBand(key) => app.dialogs.push(Dialog::merge(key)),
-        Action::MergeInto { from, into } => {
+        Action::MergeBand(key) => app.dialogs.push(Dialog::merge(key)),        Action::MergeInto { from, into } => {
             let from_name = app.lib.band(&from).map(|b| b.name.clone()).unwrap_or_default();
             let into_name = app.lib.band(&into).map(|b| b.name.clone()).unwrap_or(into.clone());
             let was_viewing = app.route == Route::Band(from.clone());
@@ -719,12 +784,13 @@ pub fn apply(app: &mut App, action: Action) {
             if !app.yt_view.syncing.insert(id) {
                 return;
             }
+            let from = if app.lib.snap.yt_playlist(id).is_some_and(|p| p.spotify().is_some()) { "Spotify" } else { "YouTube" };
             app.spawn_core(move |core| api::yt_sync(core, id), move |app, r| {
                 app.yt_view.syncing.remove(&id);
                 match r {
                     Ok(s) if s.added + s.removed == 0 && s.renamed.is_none() => {
                         if !quiet {
-                            app.toasts.success("Already in sync with YouTube");
+                            app.toasts.success(format!("Already in sync with {from}"));
                         }
                     }
                     Ok(s) => {
@@ -738,7 +804,7 @@ pub fn apply(app: &mut App, action: Action) {
                         if let Some(name) = s.renamed {
                             parts.push(format!("renamed to “{name}”"));
                         }
-                        app.toasts.success(format!("Synced with YouTube: {}", parts.join(", ")));
+                        app.toasts.success(format!("Synced with {from}: {}", parts.join(", ")));
                     }
                     // Shown on the playlist's page.
                     Err(e) if quiet => eprintln!("sync failed: {e}"),
@@ -757,10 +823,12 @@ pub fn apply(app: &mut App, action: Action) {
             }
         }
         Action::YtRemove(id) => {
-            let name = app.lib.snap.yt_playlist(id).map(|p| p.name.clone()).unwrap_or_default();
+            let pl = app.lib.snap.yt_playlist(id);
+            let name = pl.map(|p| p.name.clone()).unwrap_or_default();
+            let from = if pl.is_some_and(|p| p.spotify().is_some()) { "Spotify" } else { "YouTube" };
             app.dialogs.push(Dialog::confirm(
                 format!("Remove “{name}”?"),
-                "It's only removed from Playr: the playlist stays on YouTube, and songs you downloaded stay in your folders.".into(),
+                format!("It's only removed from Playr: the playlist stays on {from}, and songs you downloaded stay in your folders."),
                 "Remove",
                 true,
                 Action::YtRemoveNow(id),
@@ -773,11 +841,64 @@ pub fn apply(app: &mut App, action: Action) {
         }),
         Action::YtRemoveItems { id, video_ids } => {
             let n = video_ids.len();
+            let where_too = if app.lib.snap.yt_playlist(id).is_some_and(|p| p.spotify().is_some()) { "" } else { ", on YouTube too" };
             app.run(move |core| api::yt_remove_items(core, id, video_ids), move |app, _| {
-                app.toasts.info(format!("Took {} out of the playlist, on YouTube too", plural(n, "song")))
+                app.toasts.info(format!("Took {} out of the playlist{where_too}", plural(n, "song")))
             })
         }
+        Action::SpotifyReview(id) => super::ytdialogs::open_spotify(app, super::ytdialogs::SpotifyTarget::Existing(id)),
+        Action::SpotifyRecheck { id, video_ids } => app.run(move |core| api::spotify_recheck(core, id, video_ids), move |app, _| {
+            super::ytdialogs::open_spotify(app, super::ytdialogs::SpotifyTarget::Existing(id))
+        }),
+        Action::YtAddSongs { id, items } => super::ytdialogs::add_songs(app, id, items),
+        Action::MineNew(items) => {
+            let n = app.lib.snap.my_playlists.len();
+            let name = if n == 0 { "New mix".to_string() } else { format!("New mix {}", n + 1) };
+            app.dialogs.push(Dialog::prompt("New mix", "Name", name, String::new(), "", "Create", super::dialogs::PromptKind::NewMine(items)));
+        }
+        Action::MineAdd { id, items } => {
+            let name = app.lib.snap.my_playlist(id).map(|p| p.name.clone()).unwrap_or_default();
+            app.run(move |core| api::mine_add(core, id, items), move |app, r| match (r.added, r.already) {
+                (0, _) => app.toasts.info(format!("Already in “{name}”")),
+                (n, 0) => app.toasts.success(format!("Added {} to “{name}”", plural(n, "song"))),
+                (n, had) => app.toasts.success(format!("Added {} to “{name}” ({had} were in it already)", plural(n, "song"))),
+            });
+        }
+        Action::MineRemoveItems { id, items } => {
+            let n = items.len();
+            app.run(move |core| api::mine_remove_items(core, id, items), move |app, _| {
+                app.toasts.info(format!("Took {} out of the mix", plural(n, "song")))
+            })
+        }
+        Action::MineRename(id) => {
+            if let Some(p) = app.lib.snap.my_playlist(id) {
+                app.dialogs.push(Dialog::prompt("Rename mix", "Name", p.name.clone(), String::new(), "", "Rename", super::dialogs::PromptKind::RenameMine(id)));
+            }
+        }
+        Action::MineRemove(id) => {
+            let name = app.lib.snap.my_playlist(id).map(|p| p.name.clone()).unwrap_or_default();
+            app.dialogs.push(Dialog::confirm(
+                format!("Remove “{name}”?"),
+                "The mix disappears from Playr. The songs themselves stay in your library.".to_string(),
+                "Remove mix",
+                true,
+                Action::MineRemoveNow(id),
+            ));
+        }
+        Action::MineRemoveNow(id) => app.run(move |core| api::mine_remove(core, id), move |app, _| {
+            if app.route == Route::MyPlaylist(id) {
+                app.go(Route::Bands);
+            }
+        }),
         Action::OpenUrl(url) => app.run(move |_| api::open_url(url), |_, _| {}),
+        Action::MixesRemake => super::mixes::remake(app),
+        Action::MixFindAgain(id) => super::mixes::find_again(app, &id),
+        Action::RadioSlot(slot) => super::mixes::slot_clicked(app, slot),
+        Action::RadioEdit(slot) => super::mixes::edit_slot(app, slot),
+        Action::RadioRemove(slot) => super::mixes::remove_slot(app, slot),
+        Action::PlayStation(st) => super::mixes::play_station(app, st),
+        Action::RadioToggle => super::mixes::toggle_radio(app),
+        Action::RadioIdentify => super::mixes::identify(app),
     }
 }
 

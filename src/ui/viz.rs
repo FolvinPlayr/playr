@@ -1,13 +1,13 @@
-//! Optional music visualizer: a square at the bottom of the sidebar, or a strip in the mini
-//! player (toggle with its button or V). Only drawn while open; while playing the app redraws
-//! ~30 times a second, paused it sleeps.
+//! Optional music visualizer: in the empty space right of a list page's header, or a strip in
+//! the mini player (toggle with its button or V). Only drawn while open and on screen; while
+//! it's drawn and music plays the app redraws ~30 times a second, otherwise it sleeps.
 
 use super::skin::{self, Season};
 use super::theme;
 use super::widgets::icon_button;
 use super::App;
 use crate::audio::VIZ_LEN;
-use egui::{Color32, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
@@ -97,24 +97,23 @@ impl Viz {
     }
 }
 
-/// The visualizer as a square at the bottom of the sidebar, under its own heading.
-pub fn sidebar_block(app: &mut App, ui: &mut Ui) {
-    // Laid out bottom-up: the square first, then its heading above it.
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(w), Sense::click());
-    backdrop(ui, rect);
+/// The visualizer in the room right of a list page's header. Hovering it shows a ✕ to hide it.
+pub fn header_block(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let resp = ui.interact(rect, ui.scope_id().with("header-viz"), Sense::click());
+    if !skin::button(ui.painter(), rect, false) {
+        ui.painter().rect_filled(rect, 6, theme::bg_side());
+    }
     draw(app, ui, rect.shrink(6.0));
     clicks(app, resp);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("VISUALIZER").size(10.5).color(theme::text_3()).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, "✕", "Hide visualizer (V)", 11.0, None).clicked() {
-                app.prefs.viz_open = false;
-                app.save_prefs();
-            }
-            mode_menu(app, ui);
-        });
-    });
+    if ui.rect_contains_pointer(rect) {
+        // In a child of its own, so the page's layout doesn't move.
+        let spot = Rect::from_min_size(rect.right_top() + Vec2::new(-26.0, 4.0), Vec2::splat(22.0));
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+        if icon_button(&mut corner, "✕", "Hide visualizer (V)", 11.0, None).clicked() {
+            app.prefs.viz_open = false;
+            app.save_prefs();
+        }
+    }
 }
 
 /// The visualizer's background: dark, or the skin's sunken wooden frame.
@@ -130,19 +129,7 @@ pub fn clicks(app: &mut App, resp: Response) {
         let i = MODES.iter().position(|(id, _)| *id == app.prefs.viz_mode).map_or(0, |i| (i + 1) % MODES.len());
         set_mode(app, MODES[i].0);
     }
-    resp.on_hover_text("Click for the next style").context_menu(|ui| {
-        for (id, label) in MODES {
-            if ui.selectable_label(app.prefs.viz_mode == id, label).clicked() {
-                set_mode(app, id);
-                ui.close();
-            }
-        }
-    });
-}
-
-fn mode_menu(app: &mut App, ui: &mut Ui) {
-    let label = MODES.iter().find(|(id, _)| *id == app.prefs.viz_mode).map_or("Bars", |m| m.1);
-    ui.menu_button(RichText::new(format!("{label} ⏷")).size(11.0).color(theme::text_2()), |ui| {
+    resp.on_hover_text("Click for the next style, right-click to pick one").context_menu(|ui| {
         for (id, label) in MODES {
             if ui.selectable_label(app.prefs.viz_mode == id, label).clicked() {
                 set_mode(app, id);
@@ -161,6 +148,7 @@ fn set_mode(app: &mut App, id: &str) {
 
 /// Draws the chosen style into `rect`.
 pub fn draw(app: &mut App, ui: &Ui, rect: Rect) {
+    app.viz_drawn = true;
     let accent = theme::accent(&app.settings.accent);
     let painter = ui.painter_at(rect);
     if app.player.current().is_none() {

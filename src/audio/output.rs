@@ -2,7 +2,7 @@
 //! away (headphones unplugged, default device changed) and stops it after a while in pause so
 //! an idle player costs nothing.
 
-use super::{Cmd, Shared, VIZ_LEN};
+use super::{Cmd, Shared, RECENT_SECS, VIZ_LEN};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use parking_lot::Mutex;
@@ -140,6 +140,13 @@ where
                     let i = s.viz_pos;
                     s.viz[i] = mono / channels as f32;
                     s.viz_pos = (i + 1) % VIZ_LEN;
+                    let keep = (RECENT_SECS * s.out_rate as f64) as usize;
+                    if let Some(r) = &mut s.recent {
+                        r.push_back(mono / channels as f32);
+                        if r.len() > keep {
+                            r.pop_front();
+                        }
+                    }
                 } else {
                     if s.playing && s.loaded && !s.eof {
                         starved = true;

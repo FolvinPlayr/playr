@@ -159,11 +159,6 @@ fn pick_playlist(app: &mut App, p: &PlaylistResult) {
 }
 
 pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
-    // YouTube playlists were switched off in Settings while their tab was showing.
-    if app.search.tab == Tab::Playlists && !app.settings.youtube_playlists {
-        app.search.tab = Tab::Songs;
-        run_search(app);
-    }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 2 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             let back = ui.add_enabled_ui(app.can_go_back(), |ui| icon_button(ui, "←", "Back (Alt+←)", 16.0, None)).inner;
@@ -267,10 +262,8 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new("YOUTUBE MUSIC").size(10.5).color(theme::text_3()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let before = app.search.tab;
-                        if app.settings.youtube_playlists {
-                            ui.selectable_value(&mut app.search.tab, Tab::Playlists, "Playlists")
-                                .on_hover_text("Playlists people made on YouTube — click one to import it");
-                        }
+                        ui.selectable_value(&mut app.search.tab, Tab::Playlists, "Playlists")
+                            .on_hover_text("Playlists people made on YouTube — click one to import it");
                         ui.selectable_value(&mut app.search.tab, Tab::Videos, "Videos");
                         ui.selectable_value(&mut app.search.tab, Tab::Songs, "Songs");
                         if before != app.search.tab {

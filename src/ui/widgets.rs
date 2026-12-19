@@ -3,6 +3,7 @@
 use super::images::{ImgKey, Images};
 use super::skin;
 use super::theme;
+use super::App;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Ui, Vec2};
 
 pub fn fmt_time(secs: f64) -> String {
@@ -248,4 +249,39 @@ pub fn clipped_text_right(ui: &Ui, rect: Rect, text: &str, font: FontId, color: 
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let pos = Pos2::new(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0);
     ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+}
+
+/// A list page's header: the picture on the left, as tall as the text beside it (so its bottom
+/// lines up with the buttons), the text, and the visualizer, while it's on, in the room on the
+/// right. `art` draws the picture into the square it's given; `text` lays out the kicker,
+/// title, numbers and buttons from the top down.
+pub fn page_header(app: &mut App, ui: &mut Ui, art: impl FnOnce(&mut App, &mut Ui, Rect, Response), text: impl FnOnce(&mut App, &mut Ui)) {
+    const GAP: f32 = 20.0;
+    let id = ui.scope_id().with("page-header");
+    // The text's height (from the last frame) sets the picture's size.
+    let h: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(112.0);
+    let side = h.clamp(84.0, 160.0);
+    let area = ui.available_rect_before_wrap();
+    let top = area.left_top();
+    let pic = Rect::from_min_size(Pos2::new(top.x, top.y + (h - side).max(0.0)), Vec2::splat(side));
+    let resp = ui.interact(pic, id.with("art"), Sense::click());
+    art(app, ui, pic, resp);
+    let room = Rect::from_min_max(Pos2::new(pic.right() + GAP, top.y), area.max);
+    let mut col = ui.new_child(egui::UiBuilder::new().id_salt("page-header-text").max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+    text(app, &mut col);
+    let used = col.min_rect();
+    if (used.height() - h).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, used.height()));
+        ui.ctx().request_discard("page header height");
+    }
+    let bottom = used.bottom().max(pic.bottom());
+    ui.advance_cursor_after_rect(Rect::from_min_max(top, Pos2::new(area.right(), bottom)));
+    if app.prefs.viz_open {
+        // As far right as it goes, as tall as the picture, and as wide as the text leaves room for.
+        let right = area.right();
+        let left = (used.right() + 2.0 * GAP).max(right - 620.0);
+        if right - left >= 140.0 {
+            super::viz::header_block(app, ui, Rect::from_min_max(Pos2::new(left, pic.top()), Pos2::new(right, bottom)));
+        }
+    }
 }

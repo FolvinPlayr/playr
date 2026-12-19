@@ -21,6 +21,11 @@ pub enum PromptKind {
     RenamePlaylist(i64),
     NewPlaylist(Vec<String>),
     RenameYt(i64),
+    /// A playlist made by hand, with these songs.
+    NewMine(Vec<crate::player::Item>),
+    RenameMine(i64),
+    /// The link of a radio slot on the Mixes n' Radio page.
+    RadioLink(usize),
 }
 
 pub enum CoverTarget {
@@ -95,6 +100,8 @@ pub enum Dialog {
     Tags(Box<TagEditor>),
     Info { id: i64, details: Option<Box<TrackDetails>> },
     Merge { from: String, filter: String },
+    /// "Merge bands?" — band `from` was dropped on band `into`.
+    MergeConfirm { from: String, into: String },
     Folders { ids: Vec<i64>, copy: bool, options: Option<Vec<FolderOption>>, filter: String },
     Download { item: OnlineItem, name: String, folder: String, format: String, embed: bool, options: Option<Vec<FolderOption>> },
     Covers { artist: String, title: String, query: String, results: Option<Vec<CoverSuggestion>>, target: CoverTarget, busy: bool, focused: bool },
@@ -102,6 +109,8 @@ pub enum Dialog {
     YtImport(Box<super::ytdialogs::Import>),
     YtDownload(Box<super::ytdialogs::DownloadMany>),
     YtExport(Box<super::ytdialogs::Export>),
+    SpotifyImport(Box<super::ytdialogs::SpotifyImport>),
+    YtAddSongs(Box<super::ytdialogs::AddSongs>),
 }
 
 impl Dialog {
@@ -560,6 +569,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             let id = *id;
                             app.run(move |core| api::yt_rename(core, id, v), |_, _| {});
                         }
+                        PromptKind::NewMine(items) => {
+                            let items = items.clone();
+                            let n = items.len();
+                            app.run(move |core| api::mine_create(core, v, items), move |app, id| {
+                                if n > 0 {
+                                    app.toasts.success(format!("Made a mix with {}", plural(n, "song")));
+                                }
+                                app.go(super::Route::MyPlaylist(id));
+                            });
+                        }
+                        PromptKind::RenameMine(id) => {
+                            let id = *id;
+                            app.run(move |core| api::mine_rename(core, id, v), |_, _| {});
+                        }
+                        PromptKind::RadioLink(slot) => super::mixes::set_slot(app, *slot, v),
                     }
                     close = true;
                 }
@@ -617,6 +641,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     close = true;
                 }
             }
+            Dialog::MergeConfirm { from, into } => close = merge_confirm(app, ui, from, into, accent),
             Dialog::Folders { ids, copy, options, filter } => {
                 ui.set_width(460.0);
                 let verb = if *copy { "Copy" } else { "Move" };
@@ -730,6 +755,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::YtImport(d) => close = super::ytdialogs::import(app, ui, d, accent),
             Dialog::YtDownload(d) => close = super::ytdialogs::download(app, ui, d, accent),
             Dialog::YtExport(d) => close = super::ytdialogs::export(app, ui, d, accent),
+            Dialog::SpotifyImport(d) => close = super::ytdialogs::spotify(app, ui, d, accent),
+            Dialog::YtAddSongs(d) => close = super::ytdialogs::add_songs_dialog(app, ui, d, accent),
             Dialog::Covers { artist, title, query, results, target, busy, focused } => {
                 ui.set_width(560.0);
                 ui.label(RichText::new("Find a picture").size(17.0).strong());
@@ -802,6 +829,79 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let at = depth.min(app.dialogs.stack.len());
         app.dialogs.stack.insert(at, dlg);
     }
+}
+
+/// Asks before merging one band into another: shows which goes into which (as on the Bands
+/// page: cover, name, songs) and what changes. "Other way round" swaps them.
+fn merge_confirm(app: &mut App, ui: &mut Ui, from: &mut String, into: &mut String, accent: Color32) -> bool {
+    let lib = app.lib.clone();
+    // Gone in the meantime (a rescan, or merged some other way).
+    let (Some(f), Some(t)) = (lib.band(from), lib.band(into)) else { return true };
+    ui.set_width(460.0);
+    ui.label(RichText::new("Merge bands?").size(17.0).strong());
+    ui.add_space(10.0);
+
+    let art = 84.0;
+    let arrow = 60.0;
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), art + 40.0), egui::Sense::hover());
+    let col = (row.width() - arrow) / 2.0;
+    for (i, b) in [f, t].into_iter().enumerate() {
+        let cell = egui::Rect::from_min_size(row.min + Vec2::new(i as f32 * (col + arrow), 0.0), Vec2::new(col, row.height()));
+        let cover = egui::Rect::from_center_size(egui::pos2(cell.center().x, row.top() + art / 2.0), Vec2::splat(art));
+        widgets::mosaic(ui, &mut app.images, &b.covers, cover, &b.key, theme::radius());
+        let centred = |y: f32, text: &str, size: f32, color: Color32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(size), color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(col);
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(cell.center().x - galley.size().x / 2.0, y), galley, color);
+        };
+        centred(cover.bottom() + 6.0, &b.name, 13.5, theme::text());
+        centred(cover.bottom() + 24.0, &plural(b.tracks.len(), "song"), 11.5, theme::text_3());
+    }
+    let mid = egui::pos2(row.left() + col + arrow / 2.0, row.top() + art / 2.0);
+    ui.painter().text(mid, egui::Align2::CENTER_CENTER, "→", egui::FontId::proportional(26.0), accent);
+    ui.add_space(8.0);
+
+    let total = f.tracks.len() + t.tracks.len();
+    ui.label(format!(
+        "“{}” goes into “{}”. From now on its {} show up under {}, {} in all, and “{}” leaves the band list.",
+        f.name,
+        t.name,
+        plural(f.tracks.len(), "song"),
+        t.name,
+        plural(total, "song"),
+        f.name
+    ));
+    let following = lib.snap.aliases.iter().filter(|a| crate::naming::band_key(&a.target_name) == f.key).count();
+    if following > 0 {
+        let names = if following == 1 { "The name already merged into it goes".to_string() } else { format!("The {following} names already merged into it go") };
+        ui.label(format!("{names} along to {}.", t.name));
+    }
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Files aren't renamed or moved, and plays and ratings stay with the songs. You can undo it in Settings → Merged bands.")
+            .size(12.0)
+            .color(theme::text_3()),
+    );
+
+    let short = |s: &str| if s.chars().count() > 24 { format!("{}…", s.chars().take(23).collect::<String>()) } else { s.to_string() };
+    let (mut ok, mut cancel, mut swap) = (false, false, false);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        swap = ui.button("⇄  Other way round").on_hover_text(format!("Merge “{}” into “{}” instead", t.name, f.name)).clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = RichText::new(format!("Merge into {}", short(&t.name))).color(Color32::WHITE).strong();
+            ok = ui.add(egui::Button::new(label).fill(accent)).clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if swap {
+        std::mem::swap(from, into);
+    } else if ok || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        app.actions.push(Action::MergeInto { from: from.clone(), into: into.clone() });
+        return true;
+    }
+    cancel
 }
 
 fn quality_label(q: &str) -> &'static str {

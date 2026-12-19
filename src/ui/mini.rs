@@ -57,7 +57,7 @@ fn close_find(app: &mut App) {
 fn show_match(app: &mut App) {
     let Some(f) = &app.mini.find else { return };
     let hit = f.matches.get(f.at).copied();
-    app.queue_mark = hit.and_then(|i| app.player.queue.get(i)).map(|q| q.qid);
+    app.queue_mark = hit.and_then(|i| app.player.shown_queue().get(i)).map(|q| q.qid);
     if hit.is_some() {
         app.queue_reveal = hit;
     }
@@ -76,7 +76,7 @@ fn update_matches(app: &mut App) -> bool {
         Vec::new()
     } else {
         app.player
-            .queue
+            .shown_queue()
             .iter()
             .enumerate()
             .filter(|(_, it)| {
@@ -216,6 +216,8 @@ fn header(app: &mut App, ui: &mut Ui) {
                 app.save_prefs();
             }
             playerbar::viz_button(app, ui);
+            super::mixes::radio_button(app, ui);
+            super::mixes::identify_button(app, ui);
         })
         .response
         .rect;
@@ -230,7 +232,7 @@ fn header(app: &mut App, ui: &mut Ui) {
     };
     let (key, seed) = playerbar::current_art(app).unwrap_or_default();
     widgets::image_or_placeholder(ui, &mut app.images, key, art, &seed, radius);
-    let (title, band) = actions::item_title(&app.lib, &item);
+    let (title, band) = playerbar::now_playing_text(app, &item);
     widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), &title, FontId::proportional(14.5), theme::text());
     widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), &band, FontId::proportional(12.5), theme::text_2());
     ui.interact(text, ui.scope_id().with("mini-title"), Sense::hover()).on_hover_text(if band.is_empty() { title } else { format!("{title}\n{band}") });
@@ -244,8 +246,8 @@ fn controls(app: &mut App, ui: &mut Ui) {
         let open = app.prefs.mini_queue;
         let arrow = if open { "⏶" } else { "⏷" };
         let text = RichText::new(format!("☰  Queue  {arrow}")).size(12.5).color(if open { accent.text } else { theme::text_2() });
-        let n = app.player.queue.len();
-        let upcoming = app.player.index.map(|i| n.saturating_sub(i + 1)).unwrap_or(n);
+        let n = app.player.shown_queue().len();
+        let upcoming = app.player.shown_index().map(|i| n.saturating_sub(i + 1)).unwrap_or(n);
         if ui.add(egui::Button::new(text).selected(open)).on_hover_text(format!("{} up next (Ctrl+Q)", plural(upcoming, "song"))).clicked() {
             toggle_queue(app);
         }
@@ -281,14 +283,14 @@ fn queue(app: &mut App, ui: &mut Ui) {
         if app.mini.find.is_some() {
             find_row(app, ui);
         } else {
-            let from = app.player.context.as_ref().map(|c| format!("Playing from {}", c.label)).unwrap_or_else(|| "Queue".into());
+            let from = app.player.shown_context().map(|c| format!("Playing from {}", c.label)).unwrap_or_else(|| "Queue".into());
             widgets::split_row(
                 ui,
                 |ui| {
                     ui.label(RichText::new(from).size(12.0).color(theme::text_3()));
                 },
                 |ui| {
-                    let upcoming = app.player.index.map(|i| app.player.queue.len().saturating_sub(i + 1)).unwrap_or(0);
+                    let upcoming = app.player.shown_index().map(|i| app.player.shown_queue().len().saturating_sub(i + 1)).unwrap_or(0);
                     if upcoming > 0 && ui.small_button("Clear").on_hover_text("Remove the songs after the current one").clicked() {
                         app.player.clear_upcoming();
                     }

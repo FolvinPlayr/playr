@@ -9,7 +9,7 @@ use super::{App, Route};
 use crate::library::TrackOut;
 use crate::model::norm;
 use crate::player::{Context, Ctx};
-use egui::{RichText, Ui, Vec2};
+use egui::{RichText, Ui};
 use std::cmp::Ordering;
 
 pub const SORTS: [(&str, &str); 10] = [
@@ -197,7 +197,6 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
     let accent = theme::accent(&app.settings.accent);
     let radius = theme::radius();
     let all = source(app, route);
-    let art = 84.0;
     // While a song from this list is playing, its cover stands in for the list's picture (only
     // on screen — the playlist's own picture isn't changed, and comes back afterwards).
     let playing_cover = app
@@ -206,52 +205,44 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
         .and_then(|id| app.lib.track(id))
         .filter(|t| t.has_cover && all.iter().any(|&i| app.lib.tracks()[i].id == t.id))
         .map(|t| t.id);
-    let own_art = playing_cover.is_none();
-    ui.horizontal(|ui| {
-        let (rect, art_resp) = ui.allocate_exact_size(Vec2::splat(art), egui::Sense::click());
-        let (kicker, title) = match route {
-            Route::Band(key) => {
-                let band = app.lib.band(key);
-                let covers = band.map(|b| b.covers.clone()).unwrap_or_default();
-                if own_art {
+    let (kicker, title) = match route {
+        Route::Band(key) => match app.lib.band(key) {
+            Some(b) if b.unknown => ("NO BAND IN THE FILE NAME".to_string(), b.name.clone()),
+            Some(b) => ("BAND".to_string(), b.name.clone()),
+            None => ("BAND".to_string(), "Band not found".to_string()),
+        },
+        Route::Playlist(id) => match app.lib.playlist(*id) {
+            Some(p) => {
+                let kicker = if p.folders.len() > 1 { format!("PLAYLIST · {} FOLDERS", p.folders.len()) } else { "FOLDER PLAYLIST".into() };
+                (kicker, p.name.clone())
+            }
+            None => ("PLAYLIST".into(), "Playlist not found".into()),
+        },
+        _ => ("LIBRARY".into(), "All songs".into()),
+    };
+    let art = |app: &mut App, ui: &mut Ui, rect: egui::Rect, art_resp: egui::Response| {
+        if let Some(id) = playing_cover {
+            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Cover(id)), rect, &title, radius);
+        } else {
+            match route {
+                Route::Band(key) => {
+                    let covers = app.lib.band(key).map(|b| b.covers.clone()).unwrap_or_default();
                     widgets::mosaic(ui, &mut app.images, &covers, rect, key, radius);
                 }
-                match band {
-                    Some(b) if b.unknown => ("NO BAND IN THE FILE NAME".to_string(), b.name.clone()),
-                    Some(b) => ("BAND".to_string(), b.name.clone()),
-                    None => ("BAND".to_string(), "Band not found".to_string()),
-                }
+                Route::Playlist(id) => match app.lib.playlist(*id).cloned() {
+                    Some(p) => match p.image {
+                        Some(stamp) => widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Playlist(p.id, stamp)), rect, &p.name, radius),
+                        None => {
+                            let covers = app.lib.playlist_covers(&p);
+                            widgets::mosaic(ui, &mut app.images, &covers, rect, &p.name, radius);
+                        }
+                    },
+                    None => widgets::placeholder(ui, rect, &title, radius),
+                },
+                _ => widgets::placeholder(ui, rect, "all songs", radius),
             }
-            Route::Playlist(id) => match app.lib.playlist(*id).cloned() {
-                Some(p) => {
-                    let key = p.image.map(|stamp| ImgKey::Playlist(p.id, stamp));
-                    if !own_art {
-                        // The song's cover is drawn below instead.
-                    } else if key.is_some() {
-                        widgets::image_or_placeholder(ui, &mut app.images, key, rect, &p.name, radius);
-                    } else {
-                        let covers = app.lib.playlist_covers(&p);
-                        widgets::mosaic(ui, &mut app.images, &covers, rect, &p.name, radius);
-                    }
-                    let kicker = if p.folders.len() > 1 { format!("PLAYLIST · {} FOLDERS", p.folders.len()) } else { "FOLDER PLAYLIST".into() };
-                    (kicker, p.name.clone())
-                }
-                None => ("PLAYLIST".into(), "Playlist not found".into()),
-            },
-            _ => {
-                if own_art {
-                    widgets::placeholder(ui, rect, "all songs", radius);
-                }
-                ("LIBRARY".into(), "All songs".into())
-            }
-        };
-        let art_resp = match playing_cover {
-            Some(id) => {
-                widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Cover(id)), rect, &title, radius);
-                art_resp.on_hover_text("Showing the cover of the song that's playing")
-            }
-            None => art_resp,
-        };
+        }
+        let art_resp = if playing_cover.is_some() { art_resp.on_hover_text("Showing the cover of the song that's playing") } else { art_resp };
         if let Route::Playlist(id) = route {
             let id = *id;
             art_resp.on_hover_text("Right-click to change the playlist picture").context_menu(|ui| {
@@ -269,51 +260,50 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 }
             });
         }
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(kicker).size(10.5).color(theme::text_3()).strong());
-                if matches!(route, Route::Playlist(_)) {
-                    widgets::pill(ui, "LOCAL", theme::good()).on_hover_text("Songs from folders on this PC — updates by itself when files are added or deleted");
+    };
+    widgets::page_header(app, ui, art, |app, ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&kicker).size(10.5).color(theme::text_3()).strong());
+            if matches!(route, Route::Playlist(_)) {
+                widgets::pill(ui, "LOCAL", theme::good()).on_hover_text("Songs from folders on this PC — updates by itself when files are added or deleted");
+            }
+        });
+        ui.label(RichText::new(&title).size(24.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(stats_line(app, &all)).color(theme::text_2()));
+            if let Route::Band(key) = route {
+                if let Some(b) = app.lib.band(key) {
+                    let avg = b.rating;
+                    ui.label(RichText::new("·").color(theme::text_3()));
+                    widgets::stars(ui, avg, 12.0, false);
+                    ui.label(RichText::new(format!("avg {avg:.1}")).color(theme::text_3()).size(12.0));
                 }
-            });
-            ui.label(RichText::new(title).size(24.0).strong());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(stats_line(app, &all)).color(theme::text_2()));
-                if let Route::Band(key) = route {
-                    if let Some(b) = app.lib.band(key) {
-                        let avg = b.rating;
-                        ui.label(RichText::new("·").color(theme::text_3()));
-                        widgets::stars(ui, avg, 12.0, false);
-                        ui.label(RichText::new(format!("avg {avg:.1}")).color(theme::text_3()).size(12.0));
-                    }
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let enabled = !all.is_empty();
+            if ui.add_enabled(enabled, egui::Button::new(RichText::new("🔀  Shuffle").color(egui::Color32::WHITE).strong()).fill(accent.main)).clicked() {
+                let ids: Vec<i64> = all.iter().map(|&i| app.lib.tracks()[i].id).collect();
+                let ctx = context_for(app, route);
+                app.actions.push(Action::ShuffleIds { ids, ctx: Some(ctx) });
+            }
+            if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
+                let ids = app.songs.list.ids(app);
+                let ctx = context_for(app, route);
+                app.actions.push(Action::PlayIds { ids, ctx: Some(ctx) });
+            }
+            match route {
+                Route::Band(key) if app.lib.band(key).is_some_and(|b| !b.unknown) => {
+                    let key = key.clone();
+                    ui.menu_button("⋯", |ui| actions::band_menu(app, ui, &key));
                 }
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let enabled = !all.is_empty();
-                if ui.add_enabled(enabled, egui::Button::new(RichText::new("🔀  Shuffle").color(egui::Color32::WHITE).strong()).fill(accent.main)).clicked() {
-                    let ids: Vec<i64> = all.iter().map(|&i| app.lib.tracks()[i].id).collect();
-                    let ctx = context_for(app, route);
-                    app.actions.push(Action::ShuffleIds { ids, ctx: Some(ctx) });
+                Route::Playlist(id) if app.lib.playlist(*id).is_some() => {
+                    let id = *id;
+                    ui.menu_button("⋯", |ui| actions::playlist_menu(app, ui, id));
                 }
-                if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
-                    let ids = app.songs.list.ids(app);
-                    let ctx = context_for(app, route);
-                    app.actions.push(Action::PlayIds { ids, ctx: Some(ctx) });
-                }
-                match route {
-                    Route::Band(key) if app.lib.band(key).is_some_and(|b| !b.unknown) => {
-                        let key = key.clone();
-                        ui.menu_button("⋯", |ui| actions::band_menu(app, ui, &key));
-                    }
-                    Route::Playlist(id) if app.lib.playlist(*id).is_some() => {
-                        let id = *id;
-                        ui.menu_button("⋯", |ui| actions::playlist_menu(app, ui, id));
-                    }
-                    _ => {}
-                }
-            });
+                _ => {}
+            }
         });
     });
     // Extras under the header.

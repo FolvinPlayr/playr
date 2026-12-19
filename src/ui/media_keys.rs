@@ -11,7 +11,7 @@ use std::time::Duration;
 pub struct MediaKeys {
     controls: Option<MediaControls>,
     rx: mpsc::Receiver<MediaControlEvent>,
-    shown: Option<(u64, Option<usize>, Status)>,
+    shown: Option<(u64, Option<usize>, Status, Option<String>)>,
 }
 
 impl MediaKeys {
@@ -65,8 +65,8 @@ pub fn update(app: &mut App) {
     }
     let Some(controls) = app.media_keys.controls.as_mut() else { return };
     let p = &app.player;
-    let key = (p.queue_version, p.index, p.status);
-    if app.media_keys.shown == Some(key) {
+    let key = (p.queue_version, p.index, p.status, p.on_air());
+    if app.media_keys.shown.as_ref() == Some(&key) {
         return;
     }
     app.media_keys.shown = Some(key);
@@ -87,6 +87,12 @@ pub fn update(app: &mut App) {
                     )
                 }
                 Item::Online(o) => (o.album.clone(), o.thumbnail_large.clone().or(o.thumbnail.clone()), o.duration),
+                Item::Station(s) => (None, s.image.clone(), None),
+            };
+            // A station: the song on air (when it says), by the station.
+            let (title, artist) = match &item {
+                Item::Station(s) => (p.on_air().unwrap_or_else(|| s.name.clone()), s.name.clone()),
+                _ => (title, artist),
             };
             let _ = controls.set_metadata(MediaMetadata {
                 title: Some(&title),

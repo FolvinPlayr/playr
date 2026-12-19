@@ -503,32 +503,97 @@ pub fn sign_in_source(choice: &str) -> String {
 
 /// Browsers yt-dlp can read cookies from, as (key, name), with where their profiles live.
 const BROWSERS: &[(&str, &str, &[&str], &[&str])] = &[
-    // key, name, Windows folders (under %APPDATA% / %LOCALAPPDATA%), Linux folders (under ~)
-    ("firefox", "Firefox", &["R:Mozilla/Firefox/Profiles"], &[".mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"]),
-    ("librewolf", "LibreWolf", &["R:librewolf/Profiles"], &[".librewolf", ".var/app/io.gitlab.librewolf-community/.librewolf"]),
-    ("brave", "Brave", &["L:BraveSoftware/Brave-Browser/User Data"], &[".config/BraveSoftware/Brave-Browser"]),
+    // key, name, Windows folders (under R: %APPDATA%, L: %LOCALAPPDATA%, S: Scoop's folders,
+    // where its portable builds keep their profiles), Linux folders (under ~)
+    ("firefox", "Firefox", &["R:Mozilla/Firefox/Profiles", "S:persist/firefox/profile"], &[".mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"]),
+    ("librewolf", "LibreWolf", &["R:librewolf/Profiles", "S:persist/librewolf/Profiles"], &[".librewolf", ".var/app/io.gitlab.librewolf-community/.librewolf"]),
+    ("brave", "Brave", &["L:BraveSoftware/Brave-Browser/User Data", "S:persist/brave/User Data"], &[".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"]),
     ("chrome", "Chrome", &["L:Google/Chrome/User Data"], &[".config/google-chrome"]),
-    ("chromium", "Chromium", &["L:Chromium/User Data"], &[".config/chromium"]),
+    // Ungoogled Chromium too: it keeps Chromium's folders, except where Scoop puts it.
+    (
+        "chromium",
+        "Chromium",
+        &["L:Chromium/User Data", "S:persist/ungoogled-chromium/User Data", "S:persist/chromium/User Data"],
+        &[".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium", ".var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium"],
+    ),
     ("edge", "Edge", &["L:Microsoft/Edge/User Data"], &[".config/microsoft-edge"]),
     ("opera", "Opera", &["R:Opera Software/Opera Stable"], &[".config/opera"]),
-    ("vivaldi", "Vivaldi", &["L:Vivaldi/User Data"], &[".config/vivaldi"]),
+    ("vivaldi", "Vivaldi", &["L:Vivaldi/User Data", "S:persist/vivaldi/User Data"], &[".config/vivaldi"]),
+    // Chromium inside (Qt WebEngine): one profile, its cookies right in this folder.
+    ("qutebrowser", "qutebrowser", &["R:qutebrowser/data/webengine"], &[".local/share/qutebrowser/webengine", ".var/app/org.qutebrowser.qutebrowser/data/qutebrowser/webengine"]),
 ];
 
-fn browser_dir(key: &str) -> Option<PathBuf> {
-    let (_, _, win, linux) = BROWSERS.iter().find(|b| b.0 == key)?;
+/// The browser a sign-in choice is to yt-dlp (it knows Firefox and Chromium, not their kin).
+fn ytdlp_browser(key: &str) -> &str {
+    match key {
+        "librewolf" => "firefox",
+        "qutebrowser" => "chromium",
+        other => other,
+    }
+}
+
+/// Every folder of `key`'s profiles that exists here (a browser can have several: an old
+/// install and a portable one, say).
+fn browser_dirs(key: &str) -> Vec<PathBuf> {
+    let Some((_, _, win, linux)) = BROWSERS.iter().find(|b| b.0 == key) else { return Vec::new() };
     let env = |v: &str| std::env::var_os(v).map(PathBuf::from);
     let join = |base: PathBuf, rel: &str| rel.split('/').fold(base, |p, c| p.join(c));
     let candidates: Vec<PathBuf> = if cfg!(windows) {
+        // Scoop installs for the user (in %SCOOP%, or ~/scoop) or for everyone.
+        let scoop: Vec<PathBuf> = [env("SCOOP").or_else(|| env("USERPROFILE").map(|h| h.join("scoop"))), env("SCOOP_GLOBAL").or_else(|| env("ProgramData").map(|p| p.join("scoop")))]
+            .into_iter()
+            .flatten()
+            .collect();
         win.iter()
-            .filter_map(|w| {
-                let (root, rel) = w.split_once(':')?;
-                Some(join(env(if root == "R" { "APPDATA" } else { "LOCALAPPDATA" })?, rel))
+            .filter_map(|w| w.split_once(':'))
+            .flat_map(|(root, rel)| {
+                let bases = match root {
+                    "R" => env("APPDATA").into_iter().collect(),
+                    "L" => env("LOCALAPPDATA").into_iter().collect(),
+                    _ => scoop.clone(),
+                };
+                bases.into_iter().map(move |b| join(b, rel))
             })
             .collect()
     } else {
         env("HOME").map(|h| linux.iter().map(|rel| join(h.clone(), rel)).collect()).unwrap_or_default()
     };
-    candidates.into_iter().find(|d| d.is_dir())
+    candidates.into_iter().filter(|d| d.is_dir()).collect()
+}
+
+fn browser_dir(key: &str) -> Option<PathBuf> {
+    browser_dirs(key).into_iter().next()
+}
+
+/// The Firefox-like profile used last, of all the ones found: the folder its cookies are in.
+pub fn firefox_profile(key: &str) -> Option<PathBuf> {
+    newest_cookie_db(&browser_dirs(key)).and_then(|db| db.parent().map(Path::to_path_buf))
+}
+
+/// The profile a sign-in choice reads cookies from: the one used last.
+pub fn sign_in_profile(key: &str) -> Option<PathBuf> {
+    match key {
+        "firefox" | "librewolf" => firefox_profile(key),
+        _ => newest_chromium_profile(&browser_dirs(key)),
+    }
+}
+
+/// The Chromium-like profile used last, in any of `roots` (each a profile, or a folder of
+/// profiles such as "User Data"): its "Cookies" sits in it, or in its "Network" folder.
+fn newest_chromium_profile(roots: &[PathBuf]) -> Option<PathBuf> {
+    let modified = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    roots
+        .iter()
+        .flat_map(|root| {
+            let subs = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path());
+            std::iter::once(root.clone()).chain(subs.filter(|p| p.is_dir() && !p.ends_with("Network")))
+        })
+        .filter_map(|profile| {
+            let newest = [profile.join("Network").join("Cookies"), profile.join("Cookies")].iter().filter_map(|c| modified(c)).max()?;
+            Some((newest, profile))
+        })
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 /// The browsers installed here that Playr can borrow a YouTube sign-in from.
@@ -553,10 +618,12 @@ fn sign_in_args(choice: &str) -> Vec<OsString> {
         // A cookies.txt exported from the browser.
         return vec!["--cookies".into(), choice.into()];
     }
-    // Firefox-like browsers get their profile folder (yt-dlp only knows Firefox's own spot).
-    let spec = match (choice, browser_dir(choice)) {
-        ("firefox" | "librewolf", Some(dir)) => format!("firefox:{}", dir.display()),
-        _ => choice.to_string(),
+    // The profile used last, wherever it is: yt-dlp only looks in each browser's usual place
+    // (and would pick an old profile there over a portable one that's in use).
+    let browser = ytdlp_browser(choice);
+    let spec = match sign_in_profile(choice) {
+        Some(dir) => format!("{browser}:{}", dir.display()),
+        None => browser.to_string(),
     };
     vec!["--cookies-from-browser".into(), spec.into()]
 }
@@ -675,31 +742,50 @@ pub struct Cookie {
     pub host: String,
     pub name: String,
     pub value: String,
+    /// Unix time, 0 for one that lasts until the browser closes.
+    pub expires: i64,
 }
 
-/// The YouTube cookies of a sign-in choice. Firefox-based browsers and cookies.txt files are
-/// read directly, YouTube's cookies only. The other browsers encrypt theirs, so yt-dlp reads
-/// them: it writes the whole store to a file in `scratch`, which is read and deleted at once.
+/// The YouTube cookies of a sign-in choice, the ones that haven't run out. Firefox-based
+/// browsers and cookies.txt files are read directly, YouTube's cookies only. The other browsers
+/// encrypt theirs, so yt-dlp reads them: it writes the whole store to a file in `scratch`, which
+/// is read and deleted at once.
+///
+/// Browsers keep cookies that ran out on disk until they tidy up, and YouTube's website leaves
+/// a new "ST-…" one behind on most clicks: hundreds of KB of them in a profile in daily use.
 pub fn sign_in_cookies(choice: &str, ytdlp: Option<&Path>, scratch: &Path) -> Result<Vec<Cookie>> {
     let name = sign_in_name(choice);
     let mut all = if BROWSERS.iter().all(|b| b.0 != choice) {
         parse_cookies_txt(&std::fs::read_to_string(choice).with_context(|| format!("couldn't read {name}"))?)
     } else if matches!(choice, "firefox" | "librewolf") {
-        let db = browser_dir(choice).and_then(|d| newest_cookie_db(&d)).with_context(|| format!("couldn't find {name}'s cookies"))?;
+        let db = firefox_profile(choice).map(|p| p.join("cookies.sqlite")).with_context(|| format!("couldn't find {name}'s cookies"))?;
         firefox_cookies(&db).with_context(|| format!("couldn't read {name}'s cookies"))?
     } else {
         let path = ytdlp.with_context(|| format!("reading {name}'s cookies needs yt-dlp (see Settings → Tools)"))?;
         ytdlp_cookies(&YtDlp { path: path.to_path_buf(), sign_in: Some(choice.to_string()) }, scratch)?
     };
-    all.retain(|c| matches!(c.host.trim_start_matches('.'), "youtube.com" | "music.youtube.com"));
+    let now = util::now();
+    all.retain(|c| matches!(c.host.trim_start_matches('.'), "youtube.com" | "music.youtube.com") && (c.expires == 0 || c.expires > now));
     Ok(all)
 }
 
-/// The cookies.sqlite of the profile used last.
-fn newest_cookie_db(root: &Path) -> Option<PathBuf> {
+/// The cookies.sqlite of the profile used last, in any of `roots` (each a profile, or a folder
+/// of profiles). The browser writes new cookies to the "-wal" file next to it first.
+fn newest_cookie_db(roots: &[PathBuf]) -> Option<PathBuf> {
     let modified = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
-    let profiles = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path().join("cookies.sqlite"));
-    std::iter::once(root.join("cookies.sqlite")).chain(profiles).filter_map(|p| Some((modified(&p)?, p))).max_by_key(|(t, _)| *t).map(|(_, p)| p)
+    let last_write = |db: &Path| {
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        modified(db).into_iter().chain(modified(&wal)).max()
+    };
+    roots
+        .iter()
+        .flat_map(|root| {
+            let profiles = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path().join("cookies.sqlite"));
+            std::iter::once(root.join("cookies.sqlite")).chain(profiles)
+        })
+        .filter_map(|p| Some((last_write(&p)?, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 fn firefox_cookies(db: &Path) -> Result<Vec<Cookie>> {
@@ -710,12 +796,19 @@ fn firefox_cookies(db: &Path) -> Result<Vec<Cookie>> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(uri, flags)?;
         conn.busy_timeout(Duration::ZERO)?;
-        // Cookies outside containers first.
+        // Cookies outside containers first. Partitioned ones belong to YouTube players embedded
+        // on other sites, and the browser sends them only there.
         let mut stmt = conn.prepare(
-            "SELECT host, name, value FROM moz_cookies WHERE host LIKE '%youtube.com' \
+            "SELECT host, name, value, expiry FROM moz_cookies WHERE host LIKE '%youtube.com' \
+             AND INSTR(originAttributes, 'partitionKey=') = 0 \
              ORDER BY INSTR(originAttributes, 'userContextId=') > 0",
         )?;
-        let rows = stmt.query_map([], |r| Ok(Cookie { host: r.get(0)?, name: r.get(1)?, value: r.get(2)? }))?;
+        let rows = stmt.query_map([], |r| {
+            // Newer versions store milliseconds, older ones seconds.
+            let expiry: i64 = r.get(3)?;
+            let expires = if expiry > 100_000_000_000 { expiry / 1000 } else { expiry };
+            Ok(Cookie { host: r.get(0)?, name: r.get(1)?, value: r.get(2)?, expires })
+        })?;
         let mut out: Vec<Cookie> = Vec::new();
         for c in rows {
             let c = c?;
@@ -739,7 +832,12 @@ fn parse_cookies_txt(text: &str) -> Vec<Cookie> {
                 return None;
             }
             let f: Vec<&str> = line.split('\t').collect();
-            (f.len() >= 7).then(|| Cookie { host: f[0].to_string(), name: f[5].to_string(), value: f[6].to_string() })
+            (f.len() >= 7).then(|| Cookie {
+                host: f[0].to_string(),
+                name: f[5].to_string(),
+                value: f[6].to_string(),
+                expires: f[4].parse().unwrap_or(0),
+            })
         })
         .collect()
 }
@@ -1286,9 +1384,253 @@ pub fn default_file_name(core: &Core, artist: &str, title: &str) -> String {
     util::sanitize_file_name(&naming::format_name(artist, title, &style))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Artists and radio (for Mixes n' Radio)
+
+const YTM_NEXT: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+/// The "Artists" chip on YouTube Music's search page.
+const PARAMS_ARTISTS: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
+
+/// An artist's page on YouTube Music: their best-known songs and who their fans also like.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPage {
+    pub channel_id: String,
+    pub name: String,
+    pub top: Vec<crate::player::OnlineItem>,
+    /// The playlist of all their songs ("See all").
+    pub songs_list: Option<String>,
+    /// (name, channel id)
+    pub related: Vec<(String, String)>,
+}
+
+/// Letters and digits only, lower case: "Б.А.У." and "б а у" are the same name.
+fn name_key(s: &str) -> String {
+    crate::model::norm(s).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The artist YouTube Music finds for a band name: (channel id, name as YouTube writes it).
+/// None when the top result is someone else.
+pub fn find_artist(name: &str) -> Result<Option<(String, String)>> {
+    let want = name_key(name);
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let body = json!({ "context": ytm_context(), "query": name, "params": PARAMS_ARTISTS });
+    let v = ytm_post(YTM_SEARCH, &body, "search")?;
+    let mut items = Vec::new();
+    collect_items(&v, &mut items);
+    let mut first = true;
+    for item in items.into_iter().take(3) {
+        let Some(id) = item["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|b| b.starts_with("UC")) else { continue };
+        let found = runs_text(&item["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]).trim().to_string();
+        let key = name_key(&found);
+        // "The Unguided" vs "Unguided", "Beast In Black" vs "Beast in Black".
+        let close = key == want || (want.len() >= 4 && key.len() >= 4 && (key.contains(&want) || want.contains(&key)) && key.len().abs_diff(want.len()) <= 4);
+        // A typo in the name, when YouTube Music puts the right one first anyway: "INFESTED
+        // MUSHROOM" is Infected Mushroom.
+        let slip = first && typo_apart(&key, &want);
+        first = false;
+        if close || slip {
+            return Ok(Some((id.to_string(), found)));
+        }
+    }
+    Ok(None)
+}
+
+/// Two name keys a typo apart: one letter in names of 7 letters or more, two from 12. Shorter
+/// names a letter apart are too often two bands ("Ghost", "Ghast").
+fn typo_apart(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let limit = match a.len().min(b.len()) {
+        0..=6 => return false,
+        7..=11 => 1,
+        _ => 2,
+    };
+    a.len().abs_diff(b.len()) <= limit && crate::model::levenshtein(&a, &b) <= limit
+}
+
+/// An artist's page: top songs, the "See all" playlist and "Fans might also like".
+pub fn artist_page(channel_id: &str) -> Result<ArtistPage> {
+    let v = ytm_browse(&json!({ "context": ytm_context(), "browseId": channel_id }))?;
+    let name = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer", "musicResponsiveHeaderRenderer"]
+        .iter()
+        .find_map(|h| find_key(&v, h))
+        .map(|h| runs_text(&h["title"]).trim().to_string())
+        .unwrap_or_default();
+    let mut page = ArtistPage { channel_id: channel_id.to_string(), name, ..Default::default() };
+    let mut shelves = Vec::new();
+    collect_key(&v, "musicShelfRenderer", &mut shelves);
+    // The first list of songs is "Top songs" (called "Songs" on some pages).
+    if let Some(shelf) = shelves.first() {
+        let mut items = Vec::new();
+        collect_items(shelf, &mut items);
+        page.top = items.into_iter().filter_map(|i| parse_item(i, "song")).map(crate::ytplaylists::online_item).collect();
+        page.songs_list = shelf["title"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"]
+            .as_str()
+            .and_then(|b| b.strip_prefix("VL"))
+            .map(str::to_string);
+    }
+    let mut carousels = Vec::new();
+    collect_key(&v, "musicCarouselShelfRenderer", &mut carousels);
+    for c in carousels {
+        let title = runs_text(&c["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]).to_lowercase();
+        if !title.contains("might also like") && !title.contains("similar") {
+            continue;
+        }
+        let mut tiles = Vec::new();
+        collect_key(c, "musicTwoRowItemRenderer", &mut tiles);
+        for t in tiles {
+            if let Some(id) = t["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|b| b.starts_with("UC")) {
+                page.related.push((runs_text(&t["title"]).trim().to_string(), id.to_string()));
+            }
+        }
+    }
+    Ok(page)
+}
+
+fn collect_key<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if k == key {
+                    out.push(child);
+                } else {
+                    collect_key(child, key, out);
+                }
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|c| collect_key(c, key, out)),
+        _ => {}
+    }
+}
+
+/// The next stretch of a YouTube Music radio ("RDAMVM<video>", "RDAMPL<playlist>", a YouTube
+/// mix "RD…"): about 50 songs, and the token that fetches the ones after them. It never ends.
+pub fn radio(list: &str, video: Option<&str>, continuation: Option<&str>) -> Result<(Vec<SearchResult>, Option<String>)> {
+    let mut body = json!({ "context": ytm_context(), "isAudioOnly": true, "enablePersistentPlaylistPanel": true });
+    match continuation {
+        Some(token) => body["continuation"] = json!(token),
+        None => {
+            body["playlistId"] = json!(list);
+            if let Some(v) = video {
+                body["videoId"] = json!(v);
+            }
+        }
+    }
+    let v = ytm_post(YTM_NEXT, &body, "radio")?;
+    let mut rows = Vec::new();
+    collect_key(&v, "playlistPanelVideoRenderer", &mut rows);
+    let songs = rows.into_iter().filter_map(parse_panel_item).collect();
+    let next = find_key(&v, "nextRadioContinuationData")
+        .or_else(|| find_key(&v, "nextContinuationData"))
+        .and_then(|c| c["continuation"].as_str())
+        .map(str::to_string);
+    Ok((songs, next))
+}
+
+/// A song in the "Up next" list: "Artist • Album • 2019" or "Artist • 1.8B views • 19M likes".
+fn parse_panel_item(item: &Value) -> Option<SearchResult> {
+    let video_id = item["videoId"].as_str().filter(|id| valid_video_id(id))?.to_string();
+    let title = runs_text(&item["title"]).trim().to_string();
+    let mut artists = Vec::new();
+    let mut album = None;
+    let mut plain = Vec::new();
+    for run in item["longBylineText"]["runs"].as_array().into_iter().flatten() {
+        let text = run["text"].as_str().unwrap_or("").trim().to_string();
+        if text.is_empty() || text == "•" || text == "&" || text == "," {
+            continue;
+        }
+        let page = run["navigationEndpoint"]["browseEndpoint"]["browseEndpointContextSupportedConfigs"]
+            ["browseEndpointContextMusicConfig"]["pageType"]
+            .as_str()
+            .unwrap_or("");
+        match page {
+            "MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL" => artists.push(text),
+            "MUSIC_PAGE_TYPE_ALBUM" => album = Some(text),
+            _ => plain.push(text),
+        }
+    }
+    if artists.is_empty() {
+        artists.extend(plain.first().cloned());
+    }
+    let duration_text = runs_text(&item["lengthText"]);
+    let thumbs = item["thumbnail"]["thumbnails"].as_array();
+    let best = thumbs.and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_string);
+    let (thumbnail, thumbnail_large) = match &best {
+        Some(u) if u.contains("googleusercontent.com") || u.contains("ggpht.com") => (Some(sized_thumb(u, 120)), Some(sized_thumb(u, 544))),
+        _ => (Some(format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")), Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"))),
+    };
+    Some(SearchResult {
+        duration: parse_duration(&duration_text),
+        duration_text: Some(duration_text).filter(|d| !d.is_empty()),
+        artist: artists.first().cloned().unwrap_or_default(),
+        artists,
+        video_id,
+        title,
+        album,
+        thumbnail,
+        thumbnail_large,
+        kind: "song".into(),
+        extra: None,
+    })
+}
+
+/// What yt-dlp says about a link: (live now, title, channel, picture).
+pub fn link_info(dl: &YtDlp, url: &str) -> Result<(bool, String, String, Option<String>)> {
+    let out = dl
+        .command(false)
+        .args(["--no-warnings", "--skip-download", "--no-playlist", "--playlist-items", "1"])
+        .args(["--print", "%(is_live)s\t%(title)s\t%(channel,uploader)s\t%(thumbnail)s", url])
+        .output()
+        .map_err(|e| anyhow!("couldn't run yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("").trim_start_matches("ERROR:").trim();
+        bail!("{}", if line.is_empty() { "yt-dlp couldn't read that link" } else { line });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.lines().next().unwrap_or("").split('\t');
+    let live = parts.next() == Some("True");
+    let title = parts.next().filter(|t| *t != "NA").unwrap_or("").to_string();
+    let channel = parts.next().filter(|t| *t != "NA").unwrap_or("").to_string();
+    let thumb = parts.next().filter(|t| t.starts_with("http")).map(str::to_string);
+    Ok((live, title, channel, thumb))
+}
+
+/// The address of a live stream (YouTube live, a radio page yt-dlp knows) right now: audio
+/// only when there is such a format, else the smallest video that carries good sound.
+pub fn live_stream_url(dl: &YtDlp, url: &str) -> Result<String> {
+    let out = dl
+        .command(false)
+        .args(["--no-warnings", "--no-playlist", "-f", "bestaudio/93/94/92/91/best", "-g", url])
+        .output()
+        .map_err(|e| anyhow!("couldn't run yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("").trim_start_matches("ERROR:").trim();
+        bail!("{}", if line.is_empty() { "yt-dlp couldn't find the stream" } else { line });
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("http"))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("yt-dlp found no stream there"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typos_in_band_names() {
+        assert!(typo_apart(&name_key("INFESTED MUSHROOM"), &name_key("Infected Mushroom")));
+        assert!(typo_apart(&name_key("THE LONGEST JONHS"), &name_key("The Longest Johns")));
+        assert!(typo_apart(&name_key("Stratovairus"), &name_key("Stratovarius")));
+        assert!(!typo_apart(&name_key("Ghost"), &name_key("Ghast")));
+        assert!(!typo_apart(&name_key("Sabaton"), &name_key("Saxon")));
+    }
 
     fn dl(sign_in: Option<&str>) -> YtDlp {
         YtDlp { path: PathBuf::from("yt-dlp"), sign_in: sign_in.map(str::to_string) }
@@ -1335,21 +1677,71 @@ mod tests {
         let db = profile.join("cookies.sqlite");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE moz_cookies (originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT);
-             INSERT INTO moz_cookies VALUES ('^userContextId=2', 'SAPISID', 'container', '.youtube.com');
-             INSERT INTO moz_cookies VALUES ('', 'SAPISID', 'main', '.youtube.com');
-             INSERT INTO moz_cookies VALUES ('', 'PREF', 'f6=1', 'music.youtube.com');
-             INSERT INTO moz_cookies VALUES ('', 'SID', 'other-site', '.google.com');",
+            "CREATE TABLE moz_cookies (originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, expiry INTEGER);
+             INSERT INTO moz_cookies VALUES ('^partitionKey=%28https%2Creddit.com%29', 'VISITOR_INFO1_LIVE', 'embed', '.youtube.com', 1800000000000);
+             INSERT INTO moz_cookies VALUES ('^userContextId=2', 'SAPISID', 'container', '.youtube.com', 1800000000000);
+             INSERT INTO moz_cookies VALUES ('', 'SAPISID', 'main', '.youtube.com', 1800000000000);
+             INSERT INTO moz_cookies VALUES ('', 'PREF', 'f6=1', 'music.youtube.com', 1800000000);
+             INSERT INTO moz_cookies VALUES ('', 'SID', 'other-site', '.google.com', 1800000000000);",
         )
         .unwrap();
-        assert_eq!(newest_cookie_db(&dir), Some(db.clone()));
+        assert_eq!(newest_cookie_db(std::slice::from_ref(&dir)), Some(db.clone()));
+        // Of several places, the profile used last: an old install's profile loses to a
+        // portable one that's in use.
+        let old = dir.join("old").join("x.default");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("cookies.sqlite"), b"").unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(3600 * 24 * 4);
+        std::fs::File::options().write(true).open(old.join("cookies.sqlite")).unwrap().set_modified(past).unwrap();
+        assert_eq!(newest_cookie_db(&[dir.join("old"), dir.clone()]), Some(db.clone()));
         let names = |cookies: Vec<Cookie>| cookies.into_iter().map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>();
-        assert_eq!(names(firefox_cookies(&db).unwrap()), ["SAPISID=main", "PREF=f6=1"]);
+        let cookies = firefox_cookies(&db).unwrap();
+        // Milliseconds and seconds both read as seconds.
+        assert_eq!(cookies.iter().map(|c| c.expires).collect::<Vec<_>>(), [1_800_000_000, 1_800_000_000]);
+        assert_eq!(names(cookies), ["SAPISID=main", "PREF=f6=1"]);
         // Still readable while the browser holds the database locked.
         conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
         assert_eq!(names(firefox_cookies(&db).unwrap()), ["SAPISID=main", "PREF=f6=1"]);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Which profile of each browser installed here would be read.
+    /// `cargo test which_profiles -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn which_profiles() {
+        for (key, ..) in BROWSERS {
+            println!("{key}: looked in {:?} → {:?}", browser_dirs(key), sign_in_profile(key));
+        }
+        println!("offered: {:?}", sign_in_browsers());
+    }
+
+    #[test]
+    fn chromium_profiles() {
+        let dir = std::env::temp_dir().join(format!("playr chromium #{}", std::process::id()));
+        let touch = |p: PathBuf, hours_ago: u64| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(3600 * hours_ago);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        };
+        // "User Data" with two profiles (the newer keeps its cookies in "Network"), and an
+        // older install elsewhere.
+        let data = dir.join("scoop").join("User Data");
+        touch(data.join("Default").join("Network").join("Cookies"), 1);
+        touch(data.join("Profile 1").join("Cookies"), 5);
+        let old = dir.join("local").join("User Data");
+        touch(old.join("Default").join("Cookies"), 48);
+        assert_eq!(newest_chromium_profile(&[old.clone(), data.clone()]), Some(data.join("Default")));
+        // qutebrowser: the cookies sit right in the folder.
+        let qute = dir.join("webengine");
+        touch(qute.join("Cookies"), 0);
+        assert_eq!(newest_chromium_profile(&[data, qute.clone()]), Some(qute));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ytdlp_browser("qutebrowser"), "chromium");
+        assert_eq!(ytdlp_browser("librewolf"), "firefox");
+        assert_eq!(ytdlp_browser("brave"), "brave");
     }
 
     #[test]
@@ -1359,7 +1751,24 @@ mod tests {
         let c = parse_cookies_txt(text);
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].host.as_str(), c[0].name.as_str(), c[0].value.as_str()), (".youtube.com", "SAPISID", "abc/def"));
+        assert_eq!(c[0].expires, 1_800_000_000);
         assert_eq!(c[1].name, "__Secure-3PSID");
+    }
+
+    #[test]
+    fn cookies_that_ran_out_are_left_out() {
+        let file = std::env::temp_dir().join(format!("playr old cookies #{}.txt", std::process::id()));
+        let line = |host: &str, expires: i64, name: &str| format!("{host}\tTRUE\t/\tTRUE\t{expires}\t{name}\tx\n");
+        let now = util::now();
+        let mut text = line(".youtube.com", now + 3600, "SAPISID") + &line(".youtube.com", 0, "YSC") + &line(".google.com", now + 3600, "SID");
+        // What a profile in daily use has piled up.
+        for i in 0..300 {
+            text += &line(".youtube.com", now - 60 - i, &format!("ST-{i:x}"));
+        }
+        std::fs::write(&file, text).unwrap();
+        let cookies = sign_in_cookies(&file.to_string_lossy(), None, &std::env::temp_dir()).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(cookies.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["SAPISID", "YSC"]);
     }
 
     #[test]
@@ -1367,7 +1776,12 @@ mod tests {
         assert_eq!(sign_in_name("librewolf"), "LibreWolf");
         let file = std::env::temp_dir().join("cookies.txt");
         assert_eq!(sign_in_name(&file.to_string_lossy()), "cookies.txt");
-        assert_eq!(sign_in_args("brave"), vec![OsString::from("--cookies-from-browser"), OsString::from("brave")]);
+        // The profile used last goes along when there is one here.
+        let args = sign_in_args("brave");
+        assert_eq!(args[0], OsString::from("--cookies-from-browser"));
+        let spec = args[1].to_string_lossy();
+        assert!(spec == "brave" || spec.starts_with("brave:"), "{spec}");
+        assert!(sign_in_args("qutebrowser")[1].to_string_lossy().starts_with("chromium"));
         assert_eq!(sign_in_args("/tmp/cookies.txt")[0], OsString::from("--cookies"));
     }
 

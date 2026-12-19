@@ -155,6 +155,51 @@ fn migrate(conn: &Connection) -> Result<()> {
              PRAGMA user_version = 5;",
         )?;
     }
+    if version < 6 {
+        // Playlists imported from Spotify (source_id 'spotify:playlist:<id>') are rebuilt from
+        // YouTube Music. Every Spotify song is remembered with the YouTube Music song picked for
+        // it (item: JSON; NULL = none, left out), so syncing only looks for new songs. position:
+        // its place on Spotify, NULL once it's gone from there; waiting: not found for sure,
+        // waits for the user to check it.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spotify_tracks (
+                 playlist_id INTEGER NOT NULL REFERENCES yt_playlists(id) ON DELETE CASCADE,
+                 uri         TEXT    NOT NULL,
+                 position    INTEGER,
+                 title       TEXT    NOT NULL,
+                 artists     TEXT    NOT NULL,
+                 duration    REAL,
+                 item        TEXT,
+                 waiting     INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (playlist_id, uri)
+             );
+             PRAGMA user_version = 6;",
+        )?;
+    }
+    if version < 7 {
+        // Playlists made by hand, not tied to a folder. A song is your file (track_id; title
+        // and artist kept for while the file can't be found) or an online one (online: the
+        // song's JSON, video_id to tell it apart); each is in a playlist once.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS my_playlists (
+                 id         INTEGER PRIMARY KEY,
+                 name       TEXT    NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS my_playlist_items (
+                 playlist_id INTEGER NOT NULL REFERENCES my_playlists(id) ON DELETE CASCADE,
+                 position    INTEGER NOT NULL,
+                 track_id    INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
+                 title       TEXT,
+                 artist      TEXT,
+                 video_id    TEXT,
+                 online      TEXT,
+                 UNIQUE (playlist_id, track_id),
+                 UNIQUE (playlist_id, video_id)
+             );
+             PRAGMA user_version = 7;",
+        )?;
+    }
     Ok(())
 }
 
@@ -184,6 +229,8 @@ pub fn merge_track_into(conn: &Connection, from_id: i64, to_id: i64) -> Result<(
         return Ok(());
     }
     conn.execute("UPDATE plays SET track_id = ?2 WHERE track_id = ?1", params![from_id, to_id])?;
+    // Where the new row is in a playlist already, the old one leaves with its row below.
+    conn.execute("UPDATE OR IGNORE my_playlist_items SET track_id = ?2 WHERE track_id = ?1", params![from_id, to_id])?;
     conn.execute(
         "UPDATE tracks SET manual_rating = COALESCE(manual_rating, (SELECT manual_rating FROM tracks WHERE id = ?1)) WHERE id = ?2",
         params![from_id, to_id],

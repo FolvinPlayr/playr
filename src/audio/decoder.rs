@@ -3,7 +3,7 @@
 
 use super::ffmpeg::{self, FfmpegStream};
 use super::http::{HttpSource, StreamInfo};
-use super::{AudioEvent, Cmd, Shared, Waker};
+use super::{live, AudioEvent, Cmd, Shared, Waker};
 use parking_lot::Mutex;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
@@ -25,12 +25,16 @@ const RESAMPLE_CHUNK: usize = 1024;
 pub enum Source {
     File { path: PathBuf, duration: Option<f64> },
     Stream { info: StreamInfo, duration: Option<f64> },
+    /// A live stream (radio): no length, no seeking. `ffmpeg`: let ffmpeg read it (HLS,
+    /// YouTube live), otherwise Playr reads it and picks up the titles of the songs on air.
+    Live { url: String, headers: Vec<(String, String)>, ffmpeg: bool },
 }
 
 impl Source {
     pub fn duration_hint(&self) -> Option<f64> {
         match self {
             Source::File { duration, .. } | Source::Stream { duration, .. } => duration.filter(|d| *d > 0.0),
+            Source::Live { .. } => None,
         }
     }
 }
@@ -107,10 +111,15 @@ impl Decoder {
             Cmd::Load { token, source, start } => {
                 self.cur = None;
                 let (rate, channels) = {
-                    let s = self.shared.lock();
+                    let mut s = self.shared.lock();
+                    s.end_live();
                     (s.out_rate, s.out_channels)
                 };
-                match open(&source, start, rate, channels) {
+                let opened = match &source {
+                    Source::Live { .. } => open_live(&source, rate, channels, &self.shared),
+                    _ => open(&source, start, rate, channels),
+                };
+                match opened {
                     Ok((reader, duration, actual)) => {
                         let conv = Converter::new(reader.rate(rate), reader.channels(channels), rate, channels);
                         let duration = duration.or(source.duration_hint());
@@ -140,6 +149,19 @@ impl Decoder {
                     p.conv = Converter::new(p.reader.rate(rate), p.reader.channels(channels), rate, channels);
                 }
                 let actual = match &mut p.reader {
+                    // A live stream can't go back or ahead: pick it up again where it is now
+                    // (the sound card changed, most likely).
+                    _ if matches!(p.source, Source::Live { .. }) => {
+                        self.shared.lock().end_live();
+                        match open_live(&p.source, rate, channels, &self.shared) {
+                            Ok((reader, _, _)) => {
+                                p.conv = Converter::new(reader.rate(rate), reader.channels(channels), rate, channels);
+                                p.reader = reader;
+                                Ok(secs)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     Reader::Native(n) => n.seek(secs),
                     Reader::Ffmpeg(_) => match open_ffmpeg(&p.source, secs, rate, channels) {
                         Ok(f) => {
@@ -323,11 +345,93 @@ fn open_native(source: &Source) -> Result<Native, String> {
             (Box::new(f), crate::util::ext_of(path))
         }
         Source::Stream { info, .. } => (Box::new(HttpSource::open(info.clone())?), info.ext.clone()),
+        Source::Live { .. } => return Err("a live stream opens with open_live".into()),
     };
+    native_from(media, &ext)
+}
+
+type Interrupt = Arc<dyn Fn() + Send + Sync>;
+type Title = Arc<Mutex<Option<String>>>;
+
+/// Opens a live stream and tells the engine how to stop it and where its titles are. MP3, Ogg
+/// and FLAC radio is decoded here; AAC (often HE-AAC, which our decoder only half supports),
+/// Opus and the rest by ffmpeg, from the bytes Playr reads, so titles keep coming either way.
+fn open_live(source: &Source, rate: u32, channels: usize, shared: &Arc<Mutex<Shared>>) -> Result<(Reader, Option<f64>, f64), String> {
+    let Source::Live { url, headers, ffmpeg: via_ffmpeg } = source else { return Err("not a live stream".into()) };
+    let register = |interrupt: Interrupt, title: Option<Title>| {
+        let mut s = shared.lock();
+        s.interrupt = Some(interrupt);
+        s.live_title = title;
+        s.recent = Some(std::collections::VecDeque::new());
+    };
+    if *via_ffmpeg {
+        let f = ffmpeg::open_live(url, headers, rate, channels)?;
+        register(Arc::new(f.killer()), None);
+        return Ok((Reader::Ffmpeg(f), None, 0.0));
+    }
+    let stream = live::open(url, headers)?;
+    let ct = stream.content_type.clone();
+    let native_ext = if ct.contains("mpeg") || ct.contains("mp3") {
+        Some("mp3")
+    } else if ct.contains("flac") {
+        Some("flac")
+    } else if (ct.contains("ogg") || ct.contains("vorbis")) && !ct.contains("opus") {
+        Some("ogg")
+    } else {
+        None
+    };
+    let Some(ext) = native_ext else { return live_through_ffmpeg(stream, rate, channels, register) };
+    let pipe = stream.pipe.clone();
+    let title = stream.title.clone();
+    match native_from(Box::new(stream.reader), ext) {
+        Ok(n) => {
+            register(Arc::new(move || pipe.close()), Some(title));
+            Ok((Reader::Native(n), None, 0.0))
+        }
+        Err(e) => {
+            pipe.close();
+            eprintln!("radio: the built-in decoder can't read it ({e}), trying ffmpeg");
+            // The bytes the decoder looked at are gone: start again for ffmpeg.
+            live_through_ffmpeg(live::open(url, headers)?, rate, channels, register)
+        }
+    }
+}
+
+fn live_through_ffmpeg(stream: live::Live, rate: u32, channels: usize, register: impl Fn(Interrupt, Option<Title>)) -> Result<(Reader, Option<f64>, f64), String> {
+    let ct = stream.content_type.as_str();
+    let format = if ct.contains("aac") || ct.contains("mp4a") {
+        Some("aac")
+    } else if ct.contains("ogg") || ct.contains("opus") {
+        Some("ogg")
+    } else if ct.contains("mpeg") || ct.contains("mp3") {
+        Some("mp3")
+    } else {
+        None
+    };
+    let pipe = stream.pipe.clone();
+    let f = match ffmpeg::open_reader(stream.reader, format, rate, channels) {
+        Ok(f) => f,
+        Err(e) => {
+            pipe.close();
+            return Err(e);
+        }
+    };
+    let kill = f.killer();
+    register(
+        Arc::new(move || {
+            pipe.close();
+            kill();
+        }),
+        Some(stream.title),
+    );
+    Ok((Reader::Ffmpeg(f), None, 0.0))
+}
+
+fn native_from(media: Box<dyn MediaSource>, ext: &str) -> Result<Native, String> {
     let mss = MediaSourceStream::new(media, Default::default());
     let mut hint = Hint::new();
     if !ext.is_empty() {
-        hint.with_extension(&ext);
+        hint.with_extension(ext);
     }
     let format = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
@@ -355,6 +459,7 @@ fn open_ffmpeg(source: &Source, start: f64, rate: u32, channels: usize) -> Resul
     match source {
         Source::File { path, .. } => ffmpeg::open(&crate::util::path_str(path), &[], start, rate, channels),
         Source::Stream { info, .. } => ffmpeg::open(&info.url, &info.headers, start, rate, channels),
+        Source::Live { url, headers, .. } => ffmpeg::open_live(url, headers, rate, channels),
     }
 }
 

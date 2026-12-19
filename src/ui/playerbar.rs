@@ -69,7 +69,7 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
         });
         return;
     };
-    let (title, band) = actions::item_title(&app.lib, &item);
+    let (title, band) = now_playing_text(app, &item);
     ui.horizontal_centered(|ui| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
         let (key, seed) = current_art(app).unwrap_or_default();
@@ -105,10 +105,25 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
                     Item::Online(_) => {
                         widgets::pill(ui, "YouTube Music", theme::bad()).on_hover_text("Streaming from YouTube Music");
                     }
+                    Item::Station(s) => {
+                        widgets::pill(ui, "LIVE", theme::bad()).on_hover_text(format!("{} — {}", s.kind_label(), s.link));
+                    }
                 }
             });
         });
     });
+}
+
+/// Title and second line of what's playing. A station: the song on air (when it says), and
+/// the station's name.
+pub fn now_playing_text(app: &App, item: &Item) -> (String, String) {
+    match item {
+        Item::Station(s) => match app.player.on_air() {
+            Some(t) => (t, s.name.clone()),
+            None => (s.name.clone(), s.kind_label().to_string()),
+        },
+        _ => actions::item_title(&app.lib, item),
+    }
 }
 
 /// Artwork of the playing song: (image, placeholder seed).
@@ -120,6 +135,7 @@ pub fn current_art(app: &App) -> Option<(Option<ImgKey>, String)> {
             actions::item_title(&app.lib, item).0,
         ),
         Item::Online(o) => (o.thumbnail.clone().map(ImgKey::Web), o.title.clone()),
+        Item::Station(s) => (s.image.clone().map(ImgKey::Web), s.name.clone()),
     })
 }
 
@@ -211,6 +227,9 @@ pub fn play_button(app: &mut App, ui: &mut Ui) {
 
 pub fn seek_bar(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
+    if app.player.station().is_some() {
+        return live_bar(app, ui);
+    }
     let pos = app.player.position();
     let dur = app.player.duration().unwrap_or(0.0);
     // Fetch the waveform of a newly playing local song.
@@ -301,6 +320,27 @@ pub fn seek_bar(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// In place of the seek bar while a station plays: how long it's been on, and LIVE.
+fn live_bar(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let pos = app.player.position();
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        time_label(ui, fmt_time(pos));
+        let w = (ui.available_width() - 48.0).max(60.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+        let y = rect.center().y;
+        let playing = app.player.status == Status::Playing && !app.player.buffering();
+        let line = if playing { accent.main } else { accent.main.gamma_multiply(0.35) };
+        ui.painter().line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], (2.0, line));
+        let galley = ui.painter().layout_no_wrap("● LIVE".into(), FontId::proportional(10.5), if playing { theme::bad() } else { theme::text_3() });
+        let pill = Rect::from_center_size(rect.center(), galley.size() + Vec2::new(14.0, 4.0));
+        ui.painter().rect_filled(pill, 8, theme::bg_side());
+        ui.painter().galley(pill.center() - galley.size() / 2.0, galley, theme::text_3());
+        resp.on_hover_text("A live station: it can't be skipped back or ahead");
+        time_label(ui, "–:––".into());
+    });
+}
+
 /// A position / length next to the waveform, its digits centred on the waveform's middle.
 fn time_label(ui: &mut Ui, text: String) {
     let galley = ui.painter().layout_no_wrap(text, FontId::monospace(11.5), theme::text_3());
@@ -331,6 +371,8 @@ fn right_side(app: &mut App, ui: &mut Ui) {
         }
     }
     viz_button(app, ui);
+    super::mixes::radio_button(app, ui);
+    super::mixes::identify_button(app, ui);
     if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
         if icon_button(ui, "⬇", "Save this song to a folder", 15.0, None).clicked() {
             app.actions.push(Action::Download(o));

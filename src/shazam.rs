@@ -60,6 +60,40 @@ pub fn listen(path: &Path, duration: Option<f64>) -> Outcome {
     outcome
 }
 
+/// Recognises a song from sound that was just heard (the radio's last seconds): `samples` are
+/// mono at `rate`.
+pub fn listen_samples(samples: &[f32], rate: u32) -> Outcome {
+    let clip = to_16k(samples, rate);
+    if clip.len() < RATE as usize * 3 {
+        return Outcome::Failed("there isn't enough sound yet — try again in a few seconds".into());
+    }
+    let keep = (CLIP_SECS * RATE as f64) as usize;
+    let clip = &clip[clip.len().saturating_sub(keep)..];
+    let samples: Vec<i16> = clip.iter().map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
+    match identify(&signature(&samples), samples.len()) {
+        Ok(Some(h)) => Outcome::Heard(h),
+        Ok(None) => Outcome::Unknown,
+        Err(e) => Outcome::Failed(format!("Shazam couldn't be reached ({e:#})")),
+    }
+}
+
+/// Down to 16 kHz: each output sample is the average of the input samples it covers (which
+/// also keeps out most of what's above 8 kHz).
+fn to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
+    if rate == RATE {
+        return samples.to_vec();
+    }
+    let step = rate as f64 / RATE as f64;
+    let n = (samples.len() as f64 / step) as usize;
+    (0..n)
+        .map(|i| {
+            let a = (i as f64 * step) as usize;
+            let b = (((i + 1) as f64 * step) as usize).clamp(a + 1, samples.len());
+            samples[a..b].iter().sum::<f32>() / (b - a) as f32
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fingerprint
 

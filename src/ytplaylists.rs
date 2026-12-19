@@ -9,12 +9,15 @@
 //!   or the official API when the account is linked, see `ytapi`): each song is found on
 //!   YouTube Music first and you check the matches. After that, songs added to the folder go
 //!   up by themselves when they're found for sure, and songs gone from it come off.
+//! * A public Spotify playlist can be imported too: its songs are found on YouTube Music (you
+//!   check the matches), and it then follows Spotify the same way, finding new songs there.
 
 use crate::app_state::Core;
 use crate::jobs::JobHandle;
-use crate::player::OnlineItem;
+use crate::player::{Item, OnlineItem};
+use crate::settings::YoutubeAccount;
 use crate::youtube::{self, SearchResult};
-use crate::{library, lookup, util, ytapi, ytweb};
+use crate::{db, library, lookup, spotify, util, ytapi, ytweb};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -36,19 +39,63 @@ pub struct YtPlaylistOut {
     pub editable: bool,
     /// Why the last sync didn't work (the songs from before stay).
     pub sync_error: Option<String>,
+    /// From Spotify: songs there that weren't found for sure on YouTube Music, waiting for you
+    /// to check them.
+    pub waiting: usize,
     pub items: Vec<OnlineItem>,
 }
 
 /// What an imported playlist is called until YouTube gives a name.
 const DEFAULT_NAME: &str = "YouTube playlist";
 
-fn is_liked(list_id: &str) -> bool {
+pub fn is_liked(list_id: &str) -> bool {
     list_id == "LM" || list_id == "LL"
+}
+
+/// Whose Liked music the imported one is (a `YoutubeAccount`). Liked music is whichever
+/// account Playr uses, so while another one is chosen it's neither read nor changed: it would
+/// turn into that account's.
+const LIKED_ACCOUNT: &str = "yt_liked_account";
+
+fn remember_liked_account(core: &Core) -> Result<()> {
+    if !ytweb::signed_in(core) {
+        return Ok(());
+    }
+    let a = ytweb::active_account(core)?;
+    let json = serde_json::to_string(&YoutubeAccount { key: a.key.clone(), name: a.label() })?;
+    db::kv_set(&core.db.lock(), LIKED_ACCOUNT, &json)
+}
+
+fn check_liked_account(core: &Core) -> Result<()> {
+    if !ytweb::signed_in(core) {
+        return Ok(());
+    }
+    let saved = db::kv_get(&core.db.lock(), LIKED_ACCOUNT)?.and_then(|j| serde_json::from_str::<YoutubeAccount>(&j).ok());
+    let Some(saved) = saved else {
+        return Ok(());
+    };
+    let now = ytweb::active_account(core)?;
+    if now.key != saved.key {
+        bail!(
+            "this is {}'s Liked music, and Playr now uses {}. Switch back under Settings → YouTube → Account to sync it.",
+            saved.name,
+            now.label()
+        );
+    }
+    Ok(())
 }
 
 impl YtPlaylistOut {
     pub fn url(&self) -> String {
-        playlist_url(&self.source_id)
+        match self.spotify() {
+            Some(id) => spotify::playlist_url(id),
+            None => playlist_url(&self.source_id),
+        }
+    }
+
+    /// The Spotify playlist it was made from, when it was.
+    pub fn spotify(&self) -> Option<&str> {
+        spotify::from_source(&self.source_id)
     }
 }
 
@@ -239,7 +286,9 @@ pub fn song_key(artist: &str, title: &str) -> String {
 
 pub fn load_all(conn: &Connection) -> Result<Vec<YtPlaylistOut>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, source_id, refreshed_at, COALESCE(editable, 0), sync_error FROM yt_playlists ORDER BY name COLLATE NOCASE",
+        "SELECT id, name, source_id, refreshed_at, COALESCE(editable, 0), sync_error, \
+         (SELECT COUNT(*) FROM spotify_tracks s WHERE s.playlist_id = yt_playlists.id AND s.waiting = 1 AND s.position IS NOT NULL) \
+         FROM yt_playlists ORDER BY name COLLATE NOCASE",
     )?;
     let mut lists = stmt
         .query_map([], |r| {
@@ -250,6 +299,7 @@ pub fn load_all(conn: &Connection) -> Result<Vec<YtPlaylistOut>> {
                 refreshed_at: r.get(3)?,
                 editable: r.get::<_, i64>(4)? != 0,
                 sync_error: r.get(5)?,
+                waiting: r.get::<_, i64>(6)? as usize,
                 items: Vec::new(),
             })
         })?
@@ -329,6 +379,9 @@ pub fn import(core: &Core, list_id: &str) -> Result<Imported> {
     if f.items.is_empty() {
         bail!("that playlist has no songs");
     }
+    if is_liked(list_id) {
+        remember_liked_account(core)?;
+    }
     let name = if f.name.trim().is_empty() { DEFAULT_NAME.to_string() } else { f.name.trim().to_string() };
     let id = {
         let conn = core.db.lock();
@@ -387,6 +440,15 @@ pub fn sync(core: &Core, id: i64) -> Result<Synced> {
         })
         .optional()?;
     let (source, name, source_name, editable) = row.context("that playlist is gone")?;
+    if let Some(list) = spotify::from_source(&source) {
+        return sync_spotify(core, id, list, &name, source_name.as_deref());
+    }
+    if is_liked(&source) {
+        if let Err(e) = check_liked_account(core) {
+            set_sync_error(core, id, &format!("{e:#}"))?;
+            return Err(e);
+        }
+    }
     // Signed in for your own playlists (and while it isn't known yet whether it's yours).
     let f = match fetch(core, &source, editable != Some(false)) {
         Ok(f) => f,
@@ -461,6 +523,9 @@ pub fn rename(core: &Core, id: i64, name: &str) -> Result<()> {
 
 /// Removes the playlist from Playr (not from YouTube; downloaded songs stay).
 pub fn remove(core: &Core, id: i64) -> Result<()> {
+    if playlist_row(core, id).is_ok_and(|(source, _)| is_liked(&source)) {
+        db::kv_delete(&core.db.lock(), LIKED_ACCOUNT)?;
+    }
     core.db.lock().execute("DELETE FROM yt_playlists WHERE id = ?1", [id])?;
     library::refresh(core)
 }
@@ -469,6 +534,9 @@ pub fn remove(core: &Core, id: i64) -> Result<()> {
 /// so the next sync doesn't bring them back.
 pub fn remove_items(core: &Core, id: i64, video_ids: &[String]) -> Result<()> {
     let (source, editable) = playlist_row(core, id)?;
+    if spotify::from_source(&source).is_some() {
+        return spotify_leave_out(core, id, video_ids, false);
+    }
     if !editable {
         bail!("this playlist isn't yours on YouTube, so Playr shows it as it is there");
     }
@@ -478,6 +546,7 @@ pub fn remove_items(core: &Core, id: i64, video_ids: &[String]) -> Result<()> {
     {
         let _one_at_a_time = SYNC_LOCK.lock();
         if is_liked(&source) {
+            check_liked_account(core)?;
             for v in video_ids {
                 ytweb::unlike(core, v)?;
             }
@@ -506,6 +575,159 @@ pub fn remove_items(core: &Core, id: i64, video_ids: &[String]) -> Result<()> {
         }
     }
     library::refresh(core)
+}
+
+/// What adding songs to one of your playlists did.
+#[derive(Debug, Clone, Default)]
+pub struct AddedSongs {
+    pub added: usize,
+    /// On it already.
+    pub already: usize,
+    /// Your songs that weren't found for sure on YouTube Music: what was found (or why the
+    /// search failed), for you to check, by track id.
+    pub unsure: Vec<(i64, Result<(Vec<SearchResult>, Confidence), String>)>,
+    /// Why YouTube didn't take the rest, when it stopped partway.
+    pub error: Option<String>,
+}
+
+/// The YouTube Music song a file of yours is known to be: the video it was downloaded from,
+/// or an online song in one of your playlists that plays from it.
+fn known_song(snap: &library::Snapshot, track_id: i64) -> Option<OnlineItem> {
+    let t = snap.index.get(&track_id).map(|&i| &snap.tracks[i])?;
+    if let Some(video) = snap.yt_links.iter().find(|(_, &id)| id == track_id).map(|(v, _)| v) {
+        return Some(OnlineItem {
+            video_id: video.clone(),
+            title: t.title.clone(),
+            artist: t.band.clone(),
+            album: t.album.clone(),
+            duration: Some(t.duration).filter(|d| *d > 0.0),
+            thumbnail: Some(format!("https://i.ytimg.com/vi/{video}/mqdefault.jpg")),
+            thumbnail_large: Some(format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")),
+        });
+    }
+    let imported = snap.yt_playlists.iter().flat_map(|p| p.items.iter());
+    let mine = snap.my_playlists.iter().flat_map(|p| p.items.iter()).filter_map(|i| match i {
+        Item::Online(o) => Some(o),
+        Item::Local { .. } | Item::Station(_) => None,
+    });
+    imported.chain(mine).find(|o| snap.local_copy(o) == Some(track_id)).cloned()
+}
+
+/// Adds songs to the end of one of your playlists, on YouTube (to Liked music: likes them).
+/// Your files go as the YouTube Music song they're known to be, or are looked for there: the
+/// ones found for sure go along, the others come back for you to check.
+pub fn add_songs(core: &Core, id: i64, items: &[Item]) -> Result<AddedSongs> {
+    let (source, editable) = playlist_row(core, id)?;
+    if spotify::from_source(&source).is_some() || !editable {
+        bail!("this playlist isn't yours on YouTube, so Playr can't add songs to it");
+    }
+    let liked = is_liked(&source);
+    // Liking goes through the website only.
+    let api = ytapi::linked(core) && !liked;
+    if !api && !ytweb::signed_in(core) {
+        bail!("adding songs needs your YouTube sign-in: {}", ytweb::NO_SIGN_IN);
+    }
+    if liked {
+        check_liked_account(core)?;
+    }
+    let snap = core.snapshot.read().clone();
+    let pl = snap.yt_playlist(id).context("that playlist is gone")?;
+    let mut present: HashSet<String> = pl.items.iter().map(|i| i.video_id.clone()).collect();
+    let had: HashSet<i64> = pl.items.iter().filter_map(|i| snap.local_copy(i)).collect();
+    let mut out = AddedSongs::default();
+    let mut sure: Vec<OnlineItem> = Vec::new();
+    let mut look_up: Vec<i64> = Vec::new();
+    for item in items {
+        match item {
+            Item::Online(o) => sure.push(o.clone()),
+            Item::Local { id: t } if had.contains(t) => out.already += 1,
+            Item::Local { id: t } => match known_song(&snap, *t) {
+                Some(o) => sure.push(o),
+                None => look_up.push(*t),
+            },
+            Item::Station(_) => {}
+        }
+    }
+    // One at a time (searches are spaced out); once YouTube turns Playr away, searching on
+    // would only make that worse.
+    let mut turned_away: Option<String> = None;
+    for t in look_up {
+        if let Some(e) = &turned_away {
+            out.unsure.push((t, Err(e.clone())));
+            continue;
+        }
+        match match_track(core, t) {
+            Ok(m) if matches!(m.confidence, Confidence::Known | Confidence::Good) && !m.candidates.is_empty() => {
+                sure.push(online_item(m.candidates[0].clone()));
+            }
+            Ok(m) => out.unsure.push((t, Ok((m.candidates, m.confidence)))),
+            Err(e) => {
+                let e = format!("{e:#}");
+                if youtube::is_bot_check(&e) {
+                    turned_away = Some(e.clone());
+                }
+                out.unsure.push((t, Err(e)));
+            }
+        }
+    }
+    let mut fresh: Vec<OnlineItem> = Vec::new();
+    for o in sure {
+        if present.insert(o.video_id.clone()) {
+            fresh.push(o);
+        } else {
+            out.already += 1;
+        }
+    }
+    if fresh.is_empty() {
+        return Ok(out);
+    }
+    let _one_at_a_time = SYNC_LOCK.lock();
+    let videos: Vec<String> = fresh.iter().map(|o| o.video_id.clone()).collect();
+    let mut done = 0;
+    let mut failure = None;
+    // The API adds one song per call; the website adds a batch at once.
+    let batch = if liked || api { 1 } else { 25 };
+    for chunk in videos.chunks(batch) {
+        let r = if liked {
+            ytweb::like(core, &chunk[0])
+        } else if api {
+            ytapi::add_to_playlist(core, &source, &chunk[0])
+        } else {
+            ytweb::add_to_playlist(core, &source, chunk)
+        };
+        if let Err(e) = r {
+            failure = Some(e);
+            break;
+        }
+        done += chunk.len();
+    }
+    // Shown right away; the next sync brings each one's entry in the playlist.
+    if done > 0 {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        let start: i64 = if liked {
+            // Liked music has the newest first.
+            tx.execute("UPDATE yt_playlist_items SET position = position + ?2 WHERE playlist_id = ?1", params![id, done as i64])?;
+            0
+        } else {
+            tx.query_row("SELECT COALESCE(MAX(position) + 1, 0) FROM yt_playlist_items WHERE playlist_id = ?1", [id], |r| r.get(0))?
+        };
+        let mut stmt = tx.prepare(
+            "INSERT OR IGNORE INTO yt_playlist_items \
+             (playlist_id, position, video_id, title, artist, album, duration, thumbnail, thumbnail_large) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (i, o) in fresh[..done].iter().enumerate() {
+            stmt.execute(params![id, start + i as i64, o.video_id, o.title, o.artist, o.album, o.duration, o.thumbnail, o.thumbnail_large])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        drop(conn);
+        library::refresh(core)?;
+    }
+    out.added = done;
+    out.error = failure.map(|e| format!("{e:#}"));
+    Ok(out)
 }
 
 /// Songs found in the library to be YouTube videos: downloaded with Playr (remembered), or
@@ -643,17 +865,23 @@ pub fn match_track(core: &Core, track_id: i64) -> Result<ExportMatch> {
         };
         return Ok(ExportMatch { track_id, candidates: vec![known], confidence: Confidence::Known });
     }
-    let query = if t.band.is_empty() { t.title.clone() } else { format!("{} {}", t.band, t.title) };
+    let (candidates, confidence) = find_song(&t.band, &t.title, Some(t.duration).filter(|d| *d > 0.0))?;
+    Ok(ExportMatch { track_id, candidates, confidence })
+}
+
+/// Finds a song on YouTube Music: the results, best first, and how sure the first one is
+/// (searches are spaced out, see `lookup::youtube_music_search`).
+pub fn find_song(artist: &str, title: &str, duration: Option<f64>) -> Result<(Vec<SearchResult>, Confidence)> {
+    let query = if artist.is_empty() { title.to_string() } else { format!("{artist} {title}") };
     let results = lookup::youtube_music_search(&query)?;
-    let (want_title, want_variant) = lookup::title_key(&t.title);
-    let duration = Some(t.duration).filter(|d| *d > 0.0);
+    let (want_title, want_variant) = lookup::title_key(title);
     let mut scored: Vec<(u8, SearchResult)> = results
         .into_iter()
         .take(8)
         .map(|r| {
-            let (title, variant) = lookup::title_key(&r.title);
-            let title_ok = !want_title.is_empty() && title == want_title && variant == want_variant;
-            let artist_ok = !t.band.is_empty() && r.artists.iter().chain([&r.artist]).any(|a| lookup::same_artist(a, &t.band));
+            let (found, variant) = lookup::title_key(&r.title);
+            let title_ok = !want_title.is_empty() && found == want_title && variant == want_variant;
+            let artist_ok = !artist.is_empty() && r.artists.iter().chain([&r.artist]).any(|a| lookup::same_artist(a, artist));
             let length_ok = match (duration, r.duration) {
                 (Some(a), Some(b)) => lookup::duration_close(a, b),
                 _ => true,
@@ -669,7 +897,7 @@ pub fn match_track(core: &Core, track_id: i64) -> Result<ExportMatch> {
         Some(7) => Confidence::Good,
         Some(_) => Confidence::Unsure,
     };
-    Ok(ExportMatch { track_id, candidates: scored.into_iter().map(|(_, r)| r).take(6).collect(), confidence })
+    Ok((scored.into_iter().map(|(_, r)| r).take(6).collect(), confidence))
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1006,6 +1234,223 @@ pub fn stop_export(core: &Core, playlist: i64) -> Result<()> {
     library::refresh(core)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Playlists from Spotify
+
+/// A Spotify song and the YouTube Music song picked for it (None: left out).
+#[derive(Debug, Clone)]
+pub struct SpotifyPick {
+    pub uri: String,
+    pub item: Option<OnlineItem>,
+}
+
+/// At most this many new Spotify songs are looked for per sync (the searches are spaced out);
+/// the rest come next time.
+const SPOTIFY_NEW_PER_SYNC: usize = 40;
+
+/// Finds a Spotify song on YouTube Music.
+pub fn find_spotify_song(t: &spotify::Track) -> Result<(Vec<SearchResult>, Confidence)> {
+    find_song(t.artists.first().map(String::as_str).unwrap_or(""), &t.title, t.duration)
+}
+
+fn video_ids(conn: &Connection, playlist: i64) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT video_id FROM yt_playlist_items WHERE playlist_id = ?1")?;
+    let ids = stmt.query_map([playlist], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
+    Ok(ids)
+}
+
+/// Brings the remembered songs in line with Spotify's list (their places and names) and
+/// returns the ones new to Playr, as indices into `tracks`. Songs gone from Spotify lose their
+/// place but keep what was picked for them, in case they come back; ones still waiting to be
+/// checked are forgotten.
+fn place_spotify_tracks(conn: &Connection, playlist: i64, tracks: &[spotify::Track]) -> Result<Vec<usize>> {
+    conn.execute("UPDATE spotify_tracks SET position = NULL WHERE playlist_id = ?1", [playlist])?;
+    let mut update = conn.prepare(
+        "UPDATE spotify_tracks SET position = ?3, title = ?4, artists = ?5, duration = ?6 WHERE playlist_id = ?1 AND uri = ?2",
+    )?;
+    let mut fresh = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        if update.execute(params![playlist, t.uri, i as i64, t.title, t.artists.join("\n"), t.duration])? == 0 {
+            fresh.push(i);
+        }
+    }
+    conn.execute("DELETE FROM spotify_tracks WHERE playlist_id = ?1 AND position IS NULL AND waiting = 1", [playlist])?;
+    Ok(fresh)
+}
+
+fn add_spotify_track(conn: &Connection, playlist: i64, position: usize, t: &spotify::Track, item: Option<&OnlineItem>, waiting: bool) -> Result<()> {
+    let item = item.map(serde_json::to_string).transpose()?;
+    conn.execute(
+        "INSERT OR IGNORE INTO spotify_tracks (playlist_id, uri, position, title, artists, duration, item, waiting) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![playlist, t.uri, position as i64, t.title, t.artists.join("\n"), t.duration, item, waiting],
+    )?;
+    Ok(())
+}
+
+/// Records what was picked for these songs; they stop waiting.
+fn apply_spotify_picks(conn: &Connection, playlist: i64, picks: &[SpotifyPick]) -> Result<()> {
+    let mut stmt = conn.prepare("UPDATE spotify_tracks SET item = ?3, waiting = 0 WHERE playlist_id = ?1 AND uri = ?2")?;
+    for p in picks {
+        stmt.execute(params![playlist, p.uri, p.item.as_ref().map(serde_json::to_string).transpose()?])?;
+    }
+    Ok(())
+}
+
+/// The playlist's songs: what was picked for each song on Spotify, in Spotify's order.
+fn rebuild_spotify_items(conn: &Connection, playlist: i64) -> Result<()> {
+    let json: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT item FROM spotify_tracks WHERE playlist_id = ?1 AND position IS NOT NULL AND item IS NOT NULL ORDER BY position",
+        )?;
+        let rows = stmt.query_map([playlist], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        rows
+    };
+    let items: Vec<(OnlineItem, Option<String>)> = json.iter().filter_map(|j| serde_json::from_str(j).ok()).map(|i| (i, None)).collect();
+    replace_items(conn, playlist, &items)
+}
+
+/// Makes a playlist out of a Spotify one, with the songs picked for it. Songs nothing was
+/// decided for (their search failed) wait to be checked.
+pub fn import_spotify(core: &Core, list: &spotify::Playlist, picks: &[SpotifyPick]) -> Result<Imported> {
+    let source = spotify::source_id(&list.id);
+    let name = if list.name.is_empty() { "Spotify playlist".to_string() } else { list.name.clone() };
+    let id = {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        let existing: Option<i64> = tx.query_row("SELECT id FROM yt_playlists WHERE source_id = ?1", [&source], |r| r.get(0)).optional()?;
+        if existing.is_some() {
+            bail!("“{name}” is imported already");
+        }
+        tx.execute(
+            "INSERT INTO yt_playlists (name, source_id, created_at, refreshed_at, source_name, editable) VALUES (?1, ?2, ?3, ?3, ?1, 0)",
+            params![name, source, util::now()],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (i, t) in list.tracks.iter().enumerate() {
+            add_spotify_track(&tx, id, i, t, None, true)?;
+        }
+        apply_spotify_picks(&tx, id, picks)?;
+        rebuild_spotify_items(&tx, id)?;
+        tx.commit()?;
+        id
+    };
+    LAST_TRY.lock().get_or_insert_with(HashMap::new).insert(id, Instant::now());
+    library::refresh(core)?;
+    let songs = core.snapshot.read().yt_playlist(id).map_or(0, |p| p.items.len());
+    Ok(Imported { id, name, songs, refreshed: false })
+}
+
+/// Brings a playlist made from a Spotify one in line with Spotify: songs gone from there go,
+/// the order follows, and new songs are looked for on YouTube Music. The ones found for sure
+/// come in; the others wait for you to check them.
+fn sync_spotify(core: &Core, id: i64, list_id: &str, name: &str, source_name: Option<&str>) -> Result<Synced> {
+    let list = match spotify::playlist(list_id) {
+        Ok(l) => l,
+        Err(e) => {
+            set_sync_error(core, id, &format!("{e:#}"))?;
+            return Err(e);
+        }
+    };
+    let before = video_ids(&core.db.lock(), id)?;
+    if list.tracks.is_empty() && !before.is_empty() {
+        // More likely a hiccup than the playlist really emptied: keep its songs.
+        set_sync_error(core, id, "Spotify showed this playlist empty, so its songs were kept")?;
+        return Ok(Synced::default());
+    }
+    let fresh = {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        let fresh = place_spotify_tracks(&tx, id, &list.tracks)?;
+        tx.commit()?;
+        fresh
+    };
+    for &i in fresh.iter().take(SPOTIFY_NEW_PER_SYNC) {
+        let t = &list.tracks[i];
+        let item = match find_spotify_song(t) {
+            Ok((found, Confidence::Known | Confidence::Good)) => found.into_iter().next().map(online_item),
+            Ok(_) => None,
+            // YouTube may be turning Playr away: the rest are looked for next time.
+            Err(_) => break,
+        };
+        // Not found for sure: it waits for you to check it.
+        add_spotify_track(&core.db.lock(), id, i, t, item.as_ref(), item.is_none())?;
+    }
+    // The name follows Spotify's unless it was renamed in Playr.
+    let sp_name = list.name.trim().to_string();
+    let follows = source_name.is_none_or(|s| s == name);
+    let renamed = (follows && !sp_name.is_empty() && sp_name != name).then(|| sp_name.clone());
+    let after = {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        rebuild_spotify_items(&tx, id)?;
+        tx.execute(
+            "UPDATE yt_playlists SET refreshed_at = ?2, sync_error = NULL, source_name = COALESCE(NULLIF(?3, ''), source_name), \
+             name = COALESCE(?4, name) WHERE id = ?1",
+            params![id, util::now(), sp_name, renamed],
+        )?;
+        let after = video_ids(&tx, id)?;
+        tx.commit()?;
+        after
+    };
+    library::refresh(core)?;
+    Ok(Synced { added: after.difference(&before).count(), removed: before.difference(&after).count(), renamed })
+}
+
+/// Songs of a playlist made from Spotify that wait to be checked.
+pub fn spotify_waiting(core: &Core, id: i64) -> Result<Vec<spotify::Track>> {
+    let conn = core.db.lock();
+    let mut stmt = conn.prepare(
+        "SELECT uri, title, artists, duration FROM spotify_tracks WHERE playlist_id = ?1 AND waiting = 1 AND position IS NOT NULL ORDER BY position",
+    )?;
+    let rows = stmt
+        .query_map([id], |r| {
+            Ok(spotify::Track {
+                uri: r.get(0)?,
+                title: r.get(1)?,
+                artists: r.get::<_, String>(2)?.split('\n').filter(|a| !a.is_empty()).map(str::to_string).collect(),
+                duration: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Records what you picked for songs that were waiting to be checked.
+pub fn spotify_decide(core: &Core, id: i64, picks: &[SpotifyPick]) -> Result<()> {
+    let _one_at_a_time = SYNC_LOCK.lock();
+    {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        apply_spotify_picks(&tx, id, picks)?;
+        rebuild_spotify_items(&tx, id)?;
+        tx.commit()?;
+    }
+    library::refresh(core)
+}
+
+/// Takes songs out of a playlist made from Spotify, in Playr only: they stay left out, so
+/// syncing doesn't bring them back. With `again` they wait to be checked instead, so another
+/// song can be picked for them.
+pub fn spotify_leave_out(core: &Core, id: i64, video_ids: &[String], again: bool) -> Result<()> {
+    let _one_at_a_time = SYNC_LOCK.lock();
+    {
+        let conn = core.db.lock();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE spotify_tracks SET item = NULL, waiting = ?3 WHERE playlist_id = ?1 AND json_extract(item, '$.videoId') = ?2",
+            )?;
+            for v in video_ids {
+                stmt.execute(params![id, v, again])?;
+            }
+        }
+        rebuild_spotify_items(&tx, id)?;
+        tx.commit()?;
+    }
+    library::refresh(core)
+}
+
 /// How often each imported playlist is synced in the background.
 const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
 
@@ -1022,7 +1467,7 @@ pub fn sync_due(id: i64, every: Duration) -> bool {
 
 /// Keeps YouTube playlists in sync while Playr runs: imported ones soon after it starts and
 /// every 15 minutes; exported ones half a minute after the library changes (and every half
-/// hour, to retry what failed). Nothing happens while YouTube playlists are switched off.
+/// hour, to retry what failed).
 pub fn start_sync(core: Arc<Core>) {
     let spawned = std::thread::Builder::new().name("yt-sync".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs(20));
@@ -1030,10 +1475,6 @@ pub fn start_sync(core: Arc<Core>) {
         let mut changed_at: Option<Instant> = None;
         let mut exports_at: Option<Instant> = None;
         loop {
-            if !core.settings.read().youtube_playlists {
-                std::thread::sleep(Duration::from_secs(60));
-                continue;
-            }
             let snap = core.snapshot.read().clone();
             for p in &snap.yt_playlists {
                 if sync_due(p.id, SYNC_EVERY) {
@@ -1191,6 +1632,112 @@ mod live {
             println!("{:?}	{} — {} ({:.0}s)
 	→ {best}", m.confidence, t.band, t.title, t.duration);
         }
+    }
+
+    /// Imports a Spotify playlist into a scratch profile and syncs it. Looks up only a few songs
+    /// (the rest stay waiting), so YouTube Music sees about ten searches.
+    /// `PLAYR_DATA_DIR=<empty scratch dir> cargo test live_spotify_import -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_spotify_import() {
+        assert!(std::env::var_os("PLAYR_DATA_DIR").is_some(), "use a scratch profile");
+        let core = crate::app_state::Core::init().unwrap();
+        let list = spotify::playlist("37i9dQZF1DXcBWIGoYBM5M").unwrap();
+        println!("{}: {} songs", list.name, list.tracks.len());
+        let mut picks = Vec::new();
+        for t in list.tracks.iter().take(8) {
+            let (found, confidence) = find_spotify_song(t).unwrap();
+            let best = found.first().map(|c| format!("{} — {} {:?}", c.artist, c.title, c.duration)).unwrap_or_default();
+            println!("{confidence:?}\t{} ({:?})\n\t→ {best}", t.label(), t.duration);
+            let sure = matches!(confidence, Confidence::Good | Confidence::Known);
+            picks.push(SpotifyPick { uri: t.uri.clone(), item: found.into_iter().next().filter(|_| sure).map(online_item) });
+        }
+        let sure = picks.iter().filter(|p| p.item.is_some()).count();
+        assert!(sure >= 4, "only {sure} of 8 found for sure");
+        let imp = import_spotify(&core, &list, &picks).unwrap();
+        let pl = core.snapshot.read().yt_playlist(imp.id).cloned().unwrap();
+        assert_eq!(pl.items.len(), sure);
+        assert_eq!(pl.waiting, list.tracks.len() - 8);
+        assert!(pl.spotify().is_some() && pl.url().starts_with("https://open.spotify.com/playlist/"));
+        assert!(import_spotify(&core, &list, &picks).is_err(), "imported twice");
+
+        // A song new on Spotify is looked for; one gone from there goes.
+        let first = list.tracks[0].uri.clone();
+        let first_found = picks[0].item.is_some();
+        {
+            let conn = core.db.lock();
+            conn.execute("DELETE FROM spotify_tracks WHERE playlist_id = ?1 AND uri = ?2", params![imp.id, first]).unwrap();
+            let gone = serde_json::to_string(&video_item("zzzzzzzzzzz", "Gone", "Nobody", None)).unwrap();
+            conn.execute(
+                "INSERT INTO spotify_tracks (playlist_id, uri, position, title, artists, item) VALUES (?1, 'spotify:track:gone', 999, 'Gone', 'Nobody', ?2)",
+                params![imp.id, gone],
+            )
+            .unwrap();
+            rebuild_spotify_items(&conn, imp.id).unwrap();
+        }
+        let s = sync(&core, imp.id).unwrap();
+        println!("sync: {s:?}");
+        assert!(s.removed >= 1, "{s:?}");
+        let pl = core.snapshot.read().yt_playlist(imp.id).cloned().unwrap();
+        assert!(!pl.items.iter().any(|i| i.video_id == "zzzzzzzzzzz"));
+        assert!(pl.sync_error.is_none(), "{:?}", pl.sync_error);
+        // The order follows Spotify's.
+        let order: Vec<String> = {
+            let conn = core.db.lock();
+            let mut stmt = conn
+                .prepare("SELECT json_extract(item, '$.videoId') FROM spotify_tracks WHERE playlist_id = ?1 AND item IS NOT NULL AND position IS NOT NULL ORDER BY position")
+                .unwrap();
+            let rows = stmt.query_map([imp.id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap();
+            rows
+        };
+        let mut shown: Vec<String> = pl.items.iter().map(|i| i.video_id.clone()).collect();
+        shown.dedup();
+        assert_eq!(shown, order);
+        println!("first song found again: {} (was {first_found})", pl.items.len());
+
+        // Taken out in Playr: syncing doesn't bring it back. Picked again: it waits.
+        let out = pl.items[0].video_id.clone();
+        remove_items(&core, imp.id, std::slice::from_ref(&out)).unwrap();
+        sync(&core, imp.id).unwrap();
+        let pl = core.snapshot.read().yt_playlist(imp.id).cloned().unwrap();
+        assert!(!pl.items.iter().any(|i| i.video_id == out));
+        let again = pl.items[0].video_id.clone();
+        let waiting = pl.waiting;
+        spotify_leave_out(&core, imp.id, std::slice::from_ref(&again), true).unwrap();
+        let pl = core.snapshot.read().yt_playlist(imp.id).cloned().unwrap();
+        assert_eq!(pl.waiting, waiting + 1);
+        // Checked: it comes back.
+        let wait = spotify_waiting(&core, imp.id).unwrap();
+        assert_eq!(wait.len(), pl.waiting);
+        let back = wait.iter().find(|t| !list.tracks.iter().skip(8).any(|x| x.uri == t.uri)).unwrap();
+        let item = video_item(&again, &back.title, &back.artist(), back.duration);
+        spotify_decide(&core, imp.id, &[SpotifyPick { uri: back.uri.clone(), item: Some(item) }]).unwrap();
+        let pl = core.snapshot.read().yt_playlist(imp.id).cloned().unwrap();
+        assert!(pl.items.iter().any(|i| i.video_id == again));
+        assert_eq!(pl.waiting, waiting);
+
+        // Renamed in Playr: the name stays.
+        rename(&core, imp.id, "Renamed").unwrap();
+        sync(&core, imp.id).unwrap();
+        assert_eq!(core.snapshot.read().yt_playlist(imp.id).unwrap().name, "Renamed");
+    }
+
+    /// Shows what's found on YouTube Music for the first songs of a Spotify playlist.
+    /// `PLAYR_SPOTIFY=<playlist id> PLAYR_SPOTIFY_N=12 cargo test live_spotify_match -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_spotify_match() {
+        let id = std::env::var("PLAYR_SPOTIFY").unwrap_or_else(|_| "37i9dQZF1DWXRqgorJj26U".into());
+        let n = std::env::var("PLAYR_SPOTIFY_N").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+        let list = spotify::playlist(&id).unwrap();
+        let mut sure = 0;
+        for t in list.tracks.iter().take(n) {
+            let (found, confidence) = find_spotify_song(t).unwrap();
+            sure += usize::from(matches!(confidence, Confidence::Good | Confidence::Known));
+            let best = found.first().map(|c| format!("{} — {} {:?}", c.artist, c.title, c.duration)).unwrap_or_default();
+            println!("{confidence:?}\t{} ({:?})\n\t→ {best}", t.label(), t.duration);
+        }
+        println!("{}: {sure} of {} found for sure", list.name, n.min(list.tracks.len()));
     }
 
     /// Syncs every imported playlist of a profile, as the background sync would.

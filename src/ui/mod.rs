@@ -8,6 +8,8 @@ mod images;
 mod keys;
 mod media_keys;
 pub mod mini;
+mod mixes;
+mod mylist;
 mod playerbar;
 mod queue;
 mod search;
@@ -49,6 +51,12 @@ pub enum Route {
     Settings,
     /// A playlist imported from YouTube.
     YtPlaylist(i64),
+    /// A playlist made by hand.
+    MyPlaylist(i64),
+    /// Mixes n' Radio.
+    Mixes,
+    /// One of its mixes ("g:metal", "b:powerwolf").
+    Mix(String),
 }
 
 /// Interface preferences remembered between runs.
@@ -68,7 +76,13 @@ pub struct UiPrefs {
     pub queue_width: f32,
     /// Song list columns the user collapsed ("album", "plays", ...).
     pub hidden_cols: HashSet<String>,
-    /// Sidebar sections the user folded away ("library", "folders", "youtube").
+    /// How the text columns share a list's width, after the user dragged the lines between
+    /// them: list layout ("songs", "band") → column ("title", ...) → share.
+    pub col_weights: HashMap<String, HashMap<String, f32>>,
+    /// Widths of the song list's rating, plays and time columns, after the user dragged the
+    /// lines next to them: column → points.
+    pub col_widths: HashMap<String, f32>,
+    /// Sidebar sections the user folded away ("library", "folders", "mine", "youtube").
     pub folded: HashSet<String>,
     /// Showing the mini player instead of the full window.
     pub mini: bool,
@@ -95,6 +109,8 @@ impl Default for UiPrefs {
             sidebar_width: 220.0,
             queue_width: 320.0,
             hidden_cols: HashSet::new(),
+            col_weights: HashMap::new(),
+            col_widths: HashMap::new(),
             folded: HashSet::new(),
             mini: false,
             mini_width: mini::DEFAULT_WIDTH,
@@ -123,6 +139,8 @@ pub struct App {
     pub ctx: egui::Context,
     pub songs: songs::SongsView,
     pub yt_view: ytlist::YtListView,
+    pub my_view: mylist::MyListView,
+    pub mixes: mixes::MixesView,
     pub bands_view: bands::BandsView,
     pub stats_view: stats_view::StatsView,
     pub settings_view: settings_view::SettingsView,
@@ -132,6 +150,8 @@ pub struct App {
     pub jobs: Vec<Job>,
     pub jobs_open: bool,
     pub viz: viz::Viz,
+    /// The visualizer was drawn this frame (it only is on list pages and in the mini player).
+    pub viz_drawn: bool,
     pub bar: playerbar::Bar,
     pub mini: mini::Mini,
     media_keys: media_keys::MediaKeys,
@@ -139,12 +159,19 @@ pub struct App {
     pub queue_scroll: bool,
     /// Queue position of the song being dragged to a new place.
     pub queue_drag: Option<usize>,
+    /// That song is carried out of the queue (towards a playlist), as of the last frame.
+    pub queue_drag_out: bool,
     /// Scroll the queue so this position is in the middle, on its next draw.
     pub queue_reveal: Option<usize>,
     /// Queue entry (qid) outlined as the current "find in queue" match.
     pub queue_mark: Option<u64>,
-    /// Songs being carried from a song list to drop into the queue.
+    /// Songs being carried from a song list to drop into the queue or onto a playlist.
     pub song_drag: Option<Vec<crate::player::Item>>,
+    /// What letting go of the carried songs would do, said by the drop target under the
+    /// pointer this frame (false: it won't take them).
+    pub song_drop: Option<(String, bool)>,
+    /// YouTube playlists songs are being added to right now (how many drops are still going).
+    pub yt_adding: HashMap<i64, usize>,
     pub scanning: bool,
     pub scan_progress: Option<(u64, u64)>,
     pub has_ytdlp: bool,
@@ -196,8 +223,7 @@ impl App {
             Route::Settings
         } else {
             match prefs.route.clone() {
-                Some(Route::YtPlaylist(_)) if !settings.youtube_playlists => Route::Songs,
-                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings | Route::YtPlaylist(_))) => r,
+                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings | Route::YtPlaylist(_) | Route::MyPlaylist(_) | Route::Mixes | Route::Mix(_))) => r,
                 None => Route::Bands,
             }
         };
@@ -218,6 +244,8 @@ impl App {
             ctx,
             songs: songs::SongsView::default(),
             yt_view: ytlist::YtListView::default(),
+            my_view: mylist::MyListView::default(),
+            mixes: mixes::MixesView::default(),
             bands_view: bands::BandsView::default(),
             stats_view: stats_view::StatsView::default(),
             settings_view: settings_view::SettingsView::default(),
@@ -226,14 +254,18 @@ impl App {
             toasts: toasts::Toasts::default(),
             jobs_open: false,
             viz: viz::Viz::default(),
+            viz_drawn: false,
             bar: playerbar::Bar::default(),
             mini: mini::Mini::default(),
             media_keys: media_keys::MediaKeys::new(cc),
             queue_scroll: false,
             queue_drag: None,
+            queue_drag_out: false,
             queue_reveal: None,
             queue_mark: None,
             song_drag: None,
+            song_drop: None,
+            yt_adding: HashMap::new(),
             scanning: false,
             scan_progress: None,
             has_ytdlp: tools.ytdlp.is_some(),
@@ -277,13 +309,8 @@ impl App {
         });
     }
 
-    /// Pages that can be shown: YouTube playlists only while they're switched on in Settings.
-    fn allowed(&self, route: &Route) -> bool {
-        self.settings.youtube_playlists || !matches!(route, Route::YtPlaylist(_))
-    }
-
     pub fn go(&mut self, route: Route) {
-        if route == self.route || !self.allowed(&route) {
+        if route == self.route {
             return;
         }
         let prev = std::mem::replace(&mut self.route, route.clone());
@@ -297,19 +324,16 @@ impl App {
     }
 
     pub fn back(&mut self) {
-        while let Some(r) = self.back_stack.pop() {
-            if self.allowed(&r) {
-                self.route = r.clone();
-                self.prefs.route = Some(r);
-                self.prefs_dirty = true;
-                self.on_route_changed();
-                return;
-            }
+        if let Some(r) = self.back_stack.pop() {
+            self.route = r.clone();
+            self.prefs.route = Some(r);
+            self.prefs_dirty = true;
+            self.on_route_changed();
         }
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.back_stack.iter().any(|r| self.allowed(r))
+        !self.back_stack.is_empty()
     }
 
     fn on_route_changed(&mut self) {
@@ -318,6 +342,8 @@ impl App {
             Route::Stats => stats_view::load(self),
             Route::Settings => settings_view::opened(self),
             Route::YtPlaylist(id) => ytlist::opened(self, id),
+            Route::MyPlaylist(id) => self.my_view.open(id),
+            Route::Mixes | Route::Mix(_) => mixes::opened(self),
             Route::Bands => {}
         }
     }
@@ -434,7 +460,7 @@ impl App {
     fn schedule_repaint(&self) {
         let visible = !self.ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let ms = match self.player.status {
-            Status::Playing if self.prefs.viz_open && visible => 33,
+            Status::Playing if self.viz_drawn && visible => 33,
             Status::Loading => 120,
             Status::Playing if self.player.buffering() => 120,
             // Progress bar and clock; while minimized only stats bookkeeping needs a tick.
@@ -476,7 +502,9 @@ impl eframe::App for App {
         }
         self.handle_core_events();
         self.images.begin_frame(&ctx);
+        self.viz_drawn = false;
         self.update_title();
+        mixes::tick(self);
         keys::handle(self, &ctx);
 
         if self.prefs.mini {
@@ -486,6 +514,10 @@ impl eframe::App for App {
             let mut panels = skin::Frame { bar: Some(bar), bar_gaps, sidebar: Some(sidebar::show(self, ui)), queue: None };
             if self.prefs.queue_open {
                 panels.queue = Some(queue::show(self, ui));
+            } else {
+                // Closed in the middle of moving a song: that's over.
+                self.queue_drag = None;
+                self.queue_drag_out = false;
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(theme::bg()))
@@ -497,12 +529,16 @@ impl eframe::App for App {
                         Route::Stats => stats_view::show(self, ui),
                         Route::Settings => settings_view::show(self, ui),
                         Route::YtPlaylist(id) => ytlist::show(self, ui, id),
+                        Route::MyPlaylist(id) => mylist::show(self, ui, id),
+                        Route::Mixes => mixes::show(self, ui),
+                        Route::Mix(id) => mixes::show_mix(self, ui, &id),
                     }
                 });
             skin::decorate(ui, panels);
             search::results_popup(self, &ctx);
             queue::song_drag_ghost(self, &ctx);
         }
+        mixes::heard_window(self, &ctx);
         dialogs::show(self, &ctx);
         if self.jobs_open {
             toasts::jobs_window(self, &ctx);

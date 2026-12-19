@@ -1,10 +1,11 @@
 //! A playlist imported from YouTube. Its songs stream, or play from your own file when you
-//! have them. Click / Ctrl / Shift to select, double-click to play, drag onto the queue,
-//! right-click for more; the ⬇ on a row downloads that song.
+//! have them. Click / Ctrl / Shift to select, double-click to play, drag onto the queue or a
+//! playlist, right-click for more; the ⬇ on a row downloads that song.
 
 use super::actions::{self, plural, Action};
 use super::images::ImgKey;
 use super::theme;
+use super::tracklist;
 use super::widgets::{self, clipped_text, clipped_text_right, fmt_ago, fmt_long, fmt_time};
 use super::App;
 use crate::model::norm;
@@ -66,8 +67,12 @@ pub fn show(app: &mut App, ui: &mut Ui, id: i64) {
             if widgets::escaped(ui, &resp) {
                 app.yt_view.filter.clear();
             }
-            let how = if pl.editable { "it's yours: taking songs out here takes them out on YouTube too" } else { "it follows the playlist on YouTube" };
-            ui.label(RichText::new(format!("Drag songs onto the queue · ✔ = you have it, it plays from your file · {how}")).size(11.5).color(theme::text_3()));
+            let how = match (pl.spotify(), pl.editable) {
+                (Some(_), _) => "it follows the playlist on Spotify, with the songs found on YouTube Music",
+                (None, true) => "it's yours: taking songs out here takes them out on YouTube too",
+                (None, false) => "it follows the playlist on YouTube",
+            };
+            ui.label(RichText::new(format!("Drag songs onto the queue or a playlist · ✔ = you have it, it plays from your file · {how}")).size(11.5).color(theme::text_3()));
         });
         ui.add_space(4.0);
         if rows.is_empty() {
@@ -84,56 +89,62 @@ fn header(app: &mut App, ui: &mut Ui, pl: &crate::ytplaylists::YtPlaylistOut, ct
     let lib = app.lib.clone();
     let have = pl.items.iter().filter(|i| lib.snap.local_copy(i).is_some()).count();
     let duration: f64 = pl.items.iter().filter_map(|i| i.duration).sum();
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
-        let art = pl.items.first().and_then(|i| i.thumbnail_large.clone().or(i.thumbnail.clone())).map(ImgKey::Web);
-        widgets::image_or_placeholder(ui, &mut app.images, art, rect, &pl.name, theme::radius());
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("YOUTUBE PLAYLIST").size(10.5).color(theme::text_3()).strong());
-                widgets::pill(ui, "CLOUD", accent.text).on_hover_text("Songs you don't have play from YouTube");
-            });
-            ui.label(RichText::new(&pl.name).size(24.0).strong());
-            let mut line = format!("{}  ·  {}", plural(pl.items.len(), "song"), fmt_long(duration));
-            if have > 0 {
-                line += &format!("  ·  {have} in your library");
+    let art = pl.items.first().and_then(|i| i.thumbnail_large.clone().or(i.thumbnail.clone())).map(ImgKey::Web);
+    widgets::page_header(app, ui, |app, ui, rect, _| widgets::image_or_placeholder(ui, &mut app.images, art, rect, &pl.name, theme::radius()), |app, ui| {
+        let from = if pl.spotify().is_some() { "Spotify" } else { "YouTube" };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} PLAYLIST", from.to_uppercase())).size(10.5).color(theme::text_3()).strong());
+            widgets::pill(ui, "CLOUD", accent.text).on_hover_text("Songs you don't have play from YouTube");
+        });
+        ui.label(RichText::new(&pl.name).size(24.0).strong());
+        let mut line = format!("{}  ·  {}", plural(pl.items.len(), "song"), fmt_long(duration));
+        if have > 0 {
+            line += &format!("  ·  {have} in your library");
+        }
+        let syncing = app.yt_view.syncing.contains(&pl.id);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(line).color(theme::text_2()));
+            if syncing {
+                widgets::spinner(ui, 12.0);
+                ui.label(RichText::new("syncing…").color(theme::text_3()));
+            } else {
+                ui.label(RichText::new(format!("·  synced {}", fmt_ago(pl.refreshed_at)).trim_start_matches("·  ").to_string()).color(theme::text_3()))
+                    .on_hover_text(format!("Kept in sync with {from}: every 15 minutes, and when you open it"));
             }
-            let syncing = app.yt_view.syncing.contains(&pl.id);
+        });
+        if let Some(err) = &pl.sync_error {
+            ui.add(egui::Label::new(RichText::new(format!("⚠ Couldn't sync: {err}")).size(12.0).color(theme::warn())).wrap());
+        }
+        if pl.waiting > 0 {
+            let id = pl.id;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(line).color(theme::text_2()));
-                if syncing {
-                    widgets::spinner(ui, 12.0);
-                    ui.label(RichText::new("syncing…").color(theme::text_3()));
-                } else {
-                    ui.label(RichText::new(format!("·  synced {}", fmt_ago(pl.refreshed_at)).trim_start_matches("·  ").to_string()).color(theme::text_3()))
-                        .on_hover_text("Kept in sync with YouTube: every 15 minutes, and when you open it");
+                let what = if pl.waiting == 1 { "1 song from Spotify wasn't".to_string() } else { format!("{} songs from Spotify weren't", pl.waiting) };
+                ui.label(RichText::new(format!("⚠ {what} found for sure on YouTube Music")).size(12.0).color(theme::warn()));
+                if ui.small_button("Check them").clicked() {
+                    app.actions.push(Action::SpotifyReview(id));
                 }
             });
-            if let Some(err) = &pl.sync_error {
-                ui.add(egui::Label::new(RichText::new(format!("⚠ Couldn't sync: {err}")).size(12.0).color(theme::warn())).wrap());
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let enabled = !pl.items.is_empty();
+            if ui.add_enabled(enabled, egui::Button::new(RichText::new("🔀  Shuffle").color(Color32::WHITE).strong()).fill(accent.main)).clicked() {
+                app.actions.push(Action::PlayItems { items: actions::online_items(&lib, &pl.items), start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
             }
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let enabled = !pl.items.is_empty();
-                if ui.add_enabled(enabled, egui::Button::new(RichText::new("🔀  Shuffle").color(Color32::WHITE).strong()).fill(accent.main)).clicked() {
-                    app.actions.push(Action::PlayItems { items: actions::online_items(&lib, &pl.items), start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
-                }
-                if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
-                    app.actions.push(Action::PlayItems { items: actions::online_items(&lib, &pl.items), start: None, shuffle: Some(false), ctx: Some(ctx.clone()) });
-                }
-                let missing = pl.items.len() - have;
-                if missing > 0
-                    && ui.button(format!("⬇  Download {}", if have == 0 { "all".to_string() } else { format!("{missing} missing") })).on_hover_text("Save the songs you don't have yet").clicked()
-                {
-                    app.actions.push(Action::YtDownload { label: pl.name.clone(), items: pl.items.clone() });
-                }
-                if ui.add_enabled(!syncing, egui::Button::new("⟳  Sync now")).on_hover_text("It also syncs by itself every 15 minutes").clicked() {
-                    app.actions.push(Action::YtSync { id: pl.id, quiet: false });
-                }
-                let id = pl.id;
-                ui.menu_button("⋯", |ui| actions::yt_playlist_menu(app, ui, id));
-            });
+            if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
+                app.actions.push(Action::PlayItems { items: actions::online_items(&lib, &pl.items), start: None, shuffle: Some(false), ctx: Some(ctx.clone()) });
+            }
+            let missing = pl.items.len() - have;
+            if missing > 0
+                && ui.button(format!("⬇  Download {}", if have == 0 { "all".to_string() } else { format!("{missing} missing") })).on_hover_text("Save the songs you don't have yet").clicked()
+            {
+                app.actions.push(Action::YtDownload { label: pl.name.clone(), items: pl.items.clone() });
+            }
+            if ui.add_enabled(!syncing, egui::Button::new("⟳  Sync now")).on_hover_text("It also syncs by itself every 15 minutes").clicked() {
+                app.actions.push(Action::YtSync { id: pl.id, quiet: false });
+            }
+            let id = pl.id;
+            ui.menu_button("⋯", |ui| actions::yt_playlist_menu(app, ui, id));
         });
     });
 }
@@ -142,16 +153,22 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
     let accent = theme::accent(&app.settings.accent);
     let lib = app.lib.clone();
     let width = ui.available_width();
-    // Columns: number, title, artist, album, status (✔ / ⬇), time.
+    // Columns: number, title, artist, album, status (✔ / ⬇), time. Title, artist and album
+    // share the rest the way the user set them in the song list (artist = its band column),
+    // and time is as wide as the song list's.
     let num_w = 40.0;
     let status_w = 28.0;
-    let time_w = 60.0;
+    let time_w = tracklist::time_width(ui, &app.prefs);
     let flex = (width - num_w - status_w - time_w - 12.0).max(120.0);
-    let cols = [num_w, flex * 0.42, flex * 0.3, flex * 0.28, status_w, time_w];
+    let (layout, text_defaults) = tracklist::SONG_TEXT;
+    let shares: Vec<f32> = text_defaults.iter().map(|&(c, w)| tracklist::col_weight(&app.prefs, layout, c, w)).collect();
+    let sum: f32 = shares.iter().sum::<f32>().max(0.01);
+    let cols = [num_w, flex * shares[0] / sum, flex * shares[1] / sum, flex * shares[2] / sum, status_w, time_w];
 
     let (head, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::border()));
     let mut x = head.left() + 6.0;
+    let mut head_cols = Vec::new();
     for (i, label) in ["#", "Title", "Artist", "Album", "", "Time"].iter().enumerate() {
         let cell = Rect::from_min_size(Pos2::new(x, head.top()), Vec2::new(cols[i] - 8.0, head.height()));
         x += cols[i];
@@ -161,7 +178,15 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
         } else {
             clipped_text(ui, cell, label, font, theme::text_3());
         }
+        if (1..=3).contains(&i) {
+            head_cols.push(tracklist::HeadCol { col: text_defaults[i - 1].0, weight: Some(shares[i - 1]), left: cell.left(), width: cols[i] });
+        } else if i == 5 {
+            // The line after the album trades width with the time column (the status column
+            // between them stays as it is).
+            head_cols.push(tracklist::HeadCol { col: tracklist::Col::Time, weight: None, left: cell.left(), width: cols[i] });
+        }
     }
+    let dragged_line = tracklist::column_lines(app, ui, head, layout, &head_cols);
 
     let playing = app.player.current().map(|q| q.item.clone());
     let mods = ui.input(|i| i.modifiers);
@@ -173,7 +198,7 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
     let mut toast: Option<String> = None;
 
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("ytlist").show_rows(ui, ROW_H, rows.len(), |ui, range| {
+    let out = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("ytlist").show_rows(ui, ROW_H, rows.len(), |ui, range| {
         for row in range {
             let item = &items[rows[row]];
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click_and_drag());
@@ -181,7 +206,7 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
             let is_playing = match &playing {
                 Some(Item::Online(o)) => o.video_id == item.video_id,
                 Some(Item::Local { id }) => local == Some(*id),
-                None => false,
+                Some(Item::Station(_)) | None => false,
             };
             let selected = view.selected.contains(&item.video_id);
             let painter = ui.painter();
@@ -302,6 +327,27 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
                     toast = Some(if one { "Link copied".to_string() } else { format!("{n} links copied") });
                     ui.close();
                 }
+                let from_spotify = matches!(ctx.kind, Ctx::YouTube { id } if lib.snap.yt_playlist(id).is_some_and(|p| p.spotify().is_some()));
+                if let (Ctx::YouTube { id }, true) = (&ctx.kind, from_spotify) {
+                    let id = *id;
+                    let video_ids: Vec<String> = chosen.iter().map(|i| i.video_id.clone()).collect();
+                    if ui
+                        .button(if one { "⚠  Wrong song? Pick another…" } else { "⚠  Wrong songs? Pick others…" })
+                        .on_hover_text("Shows what else was found on YouTube Music for the song on Spotify")
+                        .clicked()
+                    {
+                        menu_actions.push(Action::SpotifyRecheck { id, video_ids: video_ids.clone() });
+                        ui.close();
+                    }
+                    if ui
+                        .button(RichText::new(if one { "✕  Remove from this playlist" } else { "✕  Remove these from this playlist" }).color(theme::bad()))
+                        .on_hover_text("Only in Playr: syncing with Spotify won't bring it back (your downloaded files stay)")
+                        .clicked()
+                    {
+                        menu_actions.push(Action::YtRemoveItems { id, video_ids });
+                        ui.close();
+                    }
+                }
                 let editable = matches!(ctx.kind, Ctx::YouTube { id } if lib.snap.yt_playlist(id).is_some_and(|p| p.editable));
                 if let (Ctx::YouTube { id }, true) = (&ctx.kind, editable) {
                     let id = *id;
@@ -317,6 +363,9 @@ fn list(app: &mut App, ui: &mut Ui, items: &[OnlineItem], rows: &[usize], ctx: &
             });
         }
     });
+    if let Some(x) = dragged_line {
+        ui.painter().vline(x, head.bottom()..=out.inner_rect.bottom(), (1.0, accent.main.gamma_multiply(0.6)));
+    }
     if let Some(start) = play_from {
         app.actions.push(Action::PlayItems { items: actions::online_items(&lib, items), start: Some(start), shuffle: None, ctx: Some(ctx.clone()) });
     }

@@ -1,6 +1,7 @@
 //! A fast song table: only visible rows are laid out; multi-select with the mouse (click,
 //! Ctrl/Shift-click, press-and-drag up/down) and the keyboard; right-click menu; click stars
-//! to rate. Dragging a song sideways picks it (or the selection) up to drop into the queue.
+//! to rate. Dragging a song sideways picks it (or the selection) up to drop into the queue or
+//! onto a playlist in the sidebar.
 
 use super::actions::{self, Action};
 use super::theme;
@@ -20,6 +21,14 @@ const STAR: f32 = 14.0;
 const COLLAPSED_W: f32 = 22.0;
 /// Room for the "−" that hides a column, at the right end of its header.
 const MINUS_W: f32 = 16.0;
+/// Narrowest a text column can be dragged to.
+const MIN_TEXT_W: f32 = 56.0;
+
+/// The text columns of a list layout and how they share the room the other columns leave,
+/// until the user drags the lines between them. YouTube playlists use the "songs" shares too.
+pub const SONG_TEXT: (&str, &[(Col, f32)]) = ("songs", &[(Col::Title, 0.44), (Col::Band, 0.30), (Col::Album, 0.26)]);
+/// A band's own page has no band column.
+const BAND_PAGE_TEXT: (&str, &[(Col, f32)]) = ("band", &[(Col::Title, 0.44), (Col::Album, 0.36)]);
 
 #[derive(Default)]
 pub struct TrackList {
@@ -179,27 +188,55 @@ impl Col {
     }
 }
 
+/// The user's share for a text column of a list layout, or `default`.
+pub fn col_weight(prefs: &super::UiPrefs, layout: &str, col: Col, default: f32) -> f32 {
+    prefs.col_weights.get(layout).and_then(|m| m.get(col.key())).copied().unwrap_or(default)
+}
+
+/// Narrowest a column can be dragged to: rating, plays and time keep room for their name with
+/// a sort arrow and the "−" (and the rating column for its five stars).
+fn min_width(ui: &Ui, col: Col) -> f32 {
+    match col {
+        Col::Rating | Col::Plays | Col::Time => {
+            let name = ui.painter().layout_no_wrap(format!("{} ▾", col.label()), FontId::proportional(11.0), Color32::WHITE).size().x;
+            let fits = name + MINUS_W + 10.0;
+            if col == Col::Rating {
+                fits.max(5.0 * STAR + 10.0)
+            } else {
+                fits
+            }
+        }
+        _ => MIN_TEXT_W,
+    }
+}
+
+/// The width of a column that has one of its own (rating, plays, time): the user's, or
+/// `default`, never so narrow that its name doesn't fit.
+fn col_width(ui: &Ui, prefs: &super::UiPrefs, col: Col, default: f32) -> f32 {
+    prefs.col_widths.get(col.key()).copied().unwrap_or(default).max(min_width(ui, col))
+}
+
+/// The time column's width; the YouTube and hand-made playlists' lists share it.
+pub fn time_width(ui: &Ui, prefs: &super::UiPrefs) -> f32 {
+    col_width(ui, prefs, Col::Time, TIME_W)
+}
+
 /// Column layout: (column, width, hidden). Hidden columns shrink to a "+" slot and the text
 /// columns (title, band, album) share the space that frees up.
-fn columns(width: f32, show_band: bool, hidden: &HashSet<String>) -> Vec<(Col, f32, bool)> {
-    let is_hidden = |c: Col| hidden.contains(c.key());
-    let mut flex_cols = vec![(Col::Title, 0.44)];
-    if show_band {
-        flex_cols.push((Col::Band, 0.30));
-        flex_cols.push((Col::Album, 0.26));
-    } else {
-        flex_cols.push((Col::Album, 0.36));
-    }
-    let fixed_cols = [(Col::Rating, RATING_W), (Col::Plays, PLAYS_W), (Col::Time, TIME_W)];
+fn columns(ui: &Ui, width: f32, show_band: bool, prefs: &super::UiPrefs) -> Vec<(Col, f32, bool)> {
+    let is_hidden = |c: Col| prefs.hidden_cols.contains(c.key());
+    let (layout, text_cols) = if show_band { SONG_TEXT } else { BAND_PAGE_TEXT };
+    let share = |c: Col, w: f32| col_weight(prefs, layout, c, w);
+    let fixed_cols = [(Col::Rating, RATING_W), (Col::Plays, PLAYS_W), (Col::Time, TIME_W)].map(|(c, w)| (c, col_width(ui, prefs, c, w)));
     let used: f32 = NUM_W
         + 12.0
         + fixed_cols.iter().map(|&(c, w)| if is_hidden(c) { COLLAPSED_W } else { w }).sum::<f32>()
-        + flex_cols.iter().filter(|(c, _)| is_hidden(*c)).count() as f32 * COLLAPSED_W;
-    let weight: f32 = flex_cols.iter().filter(|(c, _)| !is_hidden(*c)).map(|(_, w)| w).sum();
+        + text_cols.iter().filter(|(c, _)| is_hidden(*c)).count() as f32 * COLLAPSED_W;
+    let weight: f32 = text_cols.iter().filter(|(c, _)| !is_hidden(*c)).map(|&(c, w)| share(c, w)).sum();
     let flex = (width - used).max(80.0);
     let mut cols = vec![(Col::Num, NUM_W, false)];
-    for (c, w) in flex_cols {
-        cols.push(if is_hidden(c) { (c, COLLAPSED_W, true) } else { (c, flex * w / weight.max(0.01), false) });
+    for &(c, w) in text_cols {
+        cols.push(if is_hidden(c) { (c, COLLAPSED_W, true) } else { (c, flex * share(c, w) / weight.max(0.01), false) });
     }
     for (c, w) in fixed_cols {
         cols.push(if is_hidden(c) { (c, COLLAPSED_W, true) } else { (c, w, false) });
@@ -219,19 +256,113 @@ fn sort_key(col: Col) -> Option<&'static str> {
     }
 }
 
+/// A column in a list header that [`column_lines`] can resize.
+pub struct HeadCol {
+    pub col: Col,
+    /// Its share of the room the other columns leave (title, band, album); None for a column
+    /// with a width of its own (rating, plays, time).
+    pub weight: Option<f32>,
+    /// Where it starts and how wide it is, the gap after it included.
+    pub left: f32,
+    pub width: f32,
+}
+
+/// Gives column `i` of `cols` the width `wa` and the next one what's left of their two widths,
+/// so the list still fills its width. The other columns keep theirs: the text columns' shares
+/// are worked out again from their new widths, and rating, plays and time keep points.
+fn resize(app: &mut App, layout: &str, cols: &[HeadCol], i: usize, wa: f32) {
+    let (a, b) = (&cols[i], &cols[i + 1]);
+    let wb = a.width + b.width - wa;
+    let new_width = |c: &HeadCol| {
+        if c.col == a.col {
+            wa
+        } else if c.col == b.col {
+            wb
+        } else {
+            c.width
+        }
+    };
+    let text: Vec<&HeadCol> = cols.iter().filter(|c| c.weight.is_some()).collect();
+    let room: f32 = text.iter().map(|c| new_width(c)).sum();
+    let sum: f32 = text.iter().filter_map(|c| c.weight).sum();
+    if room > 0.0 {
+        let shares = app.prefs.col_weights.entry(layout.to_string()).or_default();
+        for c in &text {
+            shares.insert(c.col.key().to_string(), sum * new_width(c) / room);
+        }
+    }
+    for c in [a, b].into_iter().filter(|c| c.weight.is_none()) {
+        app.prefs.col_widths.insert(c.col.key().to_string(), new_width(c));
+    }
+}
+
+/// Lines between neighbouring columns of a list header (`cols` in order, hidden ones left out).
+/// Dragging one trades width between the two columns next to it only, so the list still fills
+/// its width; double-clicking puts the columns back. Returns where the line being dragged is,
+/// so the caller can draw it down through the rows too.
+pub fn column_lines(app: &mut App, ui: &Ui, head: Rect, layout: &str, cols: &[HeadCol]) -> Option<f32> {
+    let accent = theme::accent(&app.settings.accent);
+    let mut dragged_at = None;
+    for (i, pair) in cols.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        // Halfway through the gap between the two cells.
+        let x = a.left + a.width - 4.0;
+        let hit = Rect::from_x_y_ranges(x - 4.0..=x + 4.0, head.y_range());
+        let resp = ui
+            .interact(hit, ui.scope_id().with(("col-line", layout, a.col.key())), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeColumn)
+            .on_hover_text("Drag to make the columns wider or narrower · double-click to reset");
+        let active = resp.hovered() || resp.dragged();
+        let color = if active { accent.text } else { theme::text_3().gamma_multiply(0.5) };
+        let inset = if active { 3.0 } else { 6.0 };
+        ui.painter().vline(x, head.top() + inset..=head.bottom() - inset, (1.0, color));
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+            dragged_at = Some(x);
+            if let Some(p) = resp.interact_pointer_pos() {
+                let total = a.width + b.width;
+                let (min_a, min_b) = (min_width(ui, a.col).min(total / 2.0), min_width(ui, b.col).min(total / 2.0));
+                let wa = (p.x + 4.0 - a.left).clamp(min_a, total - min_b);
+                if (wa - a.width).abs() > 0.5 {
+                    resize(app, layout, cols, i, wa);
+                    // The rows were laid out with the old widths: draw again with the new ones.
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            app.save_prefs();
+        }
+        if resp.double_clicked() {
+            let mut reset = app.prefs.col_weights.remove(layout).is_some();
+            for c in cols.iter().filter(|c| c.weight.is_none()) {
+                reset |= app.prefs.col_widths.remove(c.col.key()).is_some();
+            }
+            if reset {
+                app.save_prefs();
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    dragged_at
+}
+
 /// Draws the header + rows. Returns a sort key if a column header was clicked.
 pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, show_band: bool, sort: &(String, bool)) -> Option<String> {
     let accent = theme::accent(&app.settings.accent);
     let mut clicked_sort = None;
     let width = ui.available_width();
-    let cols = columns(width, show_band, &app.prefs.hidden_cols);
+    let cols = columns(ui, width, show_band, &app.prefs);
 
-    // Header: click a name to sort, "−" to hide the column, "+" to bring it back.
+    // Header: click a name to sort, "−" to hide the column, "+" to bring it back, drag the
+    // lines between the columns to resize them.
     let (head, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::border()));
     let mut x = head.left() + 6.0;
     let mut toggle: Option<Col> = None;
     let font = FontId::proportional(11.0);
+    let (layout, text_defaults) = if show_band { SONG_TEXT } else { BAND_PAGE_TEXT };
+    let mut head_cols = Vec::new();
     for &(col, w, hidden) in &cols {
         let cell = Rect::from_min_size(Pos2::new(x, head.top()), Vec2::new(w - 8.0, head.height()));
         x += w;
@@ -246,6 +377,11 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                 toggle = Some(col);
             }
             continue;
+        }
+        if let Some(&(_, default)) = text_defaults.iter().find(|(c, _)| *c == col) {
+            head_cols.push(HeadCol { col, weight: Some(col_weight(&app.prefs, layout, col, default)), left: cell.left(), width: w });
+        } else if col != Col::Num {
+            head_cols.push(HeadCol { col, weight: None, left: cell.left(), width: w });
         }
         let key = sort_key(col);
         let active = key.is_some_and(|k| k == sort.0);
@@ -277,6 +413,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             }
         }
     }
+    let dragged_line = column_lines(app, ui, head, layout, &head_cols);
     if let Some(col) = toggle {
         let hidden = &mut app.prefs.hidden_cols;
         if !hidden.remove(col.key()) {
@@ -309,7 +446,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
 
     // Rows touch (no gap), so a row is exactly ROW_H tall — drag-select maths relies on it.
     ui.spacing_mut().item_spacing.y = 0.0;
-    scroll.show_rows(ui, ROW_H, n, |ui, range| {
+    let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
         let first_top = ui.cursor().top();
         let start = range.start;
         // Press-and-drag selection: extend from where the drag started to the row under the pointer.
@@ -464,5 +601,8 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             });
         }
     });
+    if let Some(x) = dragged_line {
+        ui.painter().vline(x, head.bottom()..=out.inner_rect.bottom(), (1.0, accent.main.gamma_multiply(0.6)));
+    }
     clicked_sort
 }

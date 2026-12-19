@@ -175,15 +175,20 @@ fn split_extras(s: &str) -> (String, Vec<String>) {
             _ => base.push(c),
         }
     }
-    // "Song - 2015 Remaster", "Song – Live at Wembley"
-    for sep in [" - ", " – ", " — "] {
-        if let Some(pos) = base.rfind(sep) {
-            let tail = words(&base[pos + sep.len()..]);
-            if has_any(&tail, VARIANT_WORDS) || has_any(&tail, NOISE_WORDS) {
-                extras.push(base[pos + sep.len()..].to_string());
-                base.truncate(pos);
-            }
+    // "Song - 2015 Remaster", "Song – Live at Wembley", and Spotify's "Song - 2015 - Remaster"
+    // (a bare year goes only when an edition note came after it: "1999" can be the title).
+    let mut stripped = false;
+    loop {
+        let cut = [" - ", " – ", " — "].iter().filter_map(|sep| base.rfind(sep).map(|pos| (pos, sep.len()))).max_by_key(|(pos, _)| *pos);
+        let Some((pos, len)) = cut else { break };
+        let tail = words(&base[pos + len..]);
+        let year = tail.len() == 1 && tail[0].len() == 4 && tail[0].chars().all(|c| c.is_ascii_digit());
+        if !(has_any(&tail, VARIANT_WORDS) || has_any(&tail, NOISE_WORDS) || (year && stripped)) {
+            break;
         }
+        extras.push(base[pos + len..].to_string());
+        base.truncate(pos);
+        stripped = true;
     }
     (base.split_whitespace().collect::<Vec<_>>().join(" "), extras)
 }
@@ -838,6 +843,10 @@ mod tests {
         assert_eq!(title_key("Apocalypse 1992"), ("apocalypse1992".into(), false));
         assert_eq!(title_key("The Trooper (2015 Remaster)"), ("thetrooper".into(), false));
         assert_eq!(title_key("The Trooper - 2015 Remaster"), ("thetrooper".into(), false));
+        // Spotify's way of writing editions.
+        assert_eq!(title_key("Rock You Like a Hurricane - 2015 - Remaster"), title_key("Rock You Like a Hurricane (2015 - Remaster)"));
+        assert_eq!(title_key("Song - Live - 2011 Remaster"), ("song".into(), true));
+        assert_eq!(title_key("Party Like - 1999"), ("partylike1999".into(), false));
         assert_eq!(title_key("The Trooper (Live Long Beach Arena)"), ("thetrooper".into(), true));
         assert_eq!(title_key("Don't Stop Me Now"), title_key("dont stop me now"));
         assert_eq!(clean_display("The Trooper (2015 Remaster)"), "The Trooper");

@@ -8,8 +8,8 @@ use crate::library::{self, ScanReport, TrackOut};
 use crate::settings::Settings;
 use crate::tools::{self, ToolStatus};
 use crate::youtube::{self, DownloadRequest, Prepared, SearchResult};
-use crate::player::OnlineItem;
-use crate::{naming, tags, util, watcher, ytapi, ytplaylists, ytweb};
+use crate::player::{Item, OnlineItem};
+use crate::{myplaylists, naming, spotify, tags, util, watcher, ytapi, ytplaylists, ytweb};
 use anyhow::{bail, Context};
 use rusqlite::params;
 use serde::Serialize;
@@ -527,6 +527,43 @@ pub fn yt_import(core: &Arc<Core>, link: String) -> Res<ytplaylists::Imported> {
     })
 }
 
+/// Reads a public Spotify playlist's songs (to find them on YouTube Music next).
+pub fn spotify_open(link: String) -> Res<spotify::Playlist> {
+    blocking(move || {
+        let id = spotify::playlist_id(&link).context("that Spotify link isn't a playlist: on Spotify, use Share → Copy link to playlist")?;
+        let list = spotify::playlist(&id)?;
+        if list.tracks.is_empty() {
+            bail!("that playlist has no songs");
+        }
+        Ok(list)
+    })
+}
+
+pub fn spotify_match(track: spotify::Track) -> Res<(Vec<SearchResult>, ytplaylists::Confidence)> {
+    blocking(move || ytplaylists::find_spotify_song(&track))
+}
+
+pub fn spotify_import(core: &Arc<Core>, list: spotify::Playlist, picks: Vec<ytplaylists::SpotifyPick>) -> Res<ytplaylists::Imported> {
+    let core = core.clone();
+    blocking(move || ytplaylists::import_spotify(&core, &list, &picks))
+}
+
+pub fn spotify_waiting(core: &Arc<Core>, id: i64) -> Res<Vec<spotify::Track>> {
+    let core = core.clone();
+    blocking(move || ytplaylists::spotify_waiting(&core, id))
+}
+
+pub fn spotify_decide(core: &Arc<Core>, id: i64, picks: Vec<ytplaylists::SpotifyPick>) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::spotify_decide(&core, id, &picks))
+}
+
+/// Takes songs out of a playlist made from Spotify so that other songs can be picked for them.
+pub fn spotify_recheck(core: &Arc<Core>, id: i64, video_ids: Vec<String>) -> Res<()> {
+    let core = core.clone();
+    blocking(move || ytplaylists::spotify_leave_out(&core, id, &video_ids, true))
+}
+
 pub fn yt_stop_export(core: &Arc<Core>, playlist: i64) -> Res<()> {
     let core = core.clone();
     blocking(move || ytplaylists::stop_export(&core, playlist))
@@ -550,6 +587,37 @@ pub fn yt_remove(core: &Arc<Core>, id: i64) -> Res<()> {
 pub fn yt_remove_items(core: &Arc<Core>, id: i64, video_ids: Vec<String>) -> Res<()> {
     let core = core.clone();
     blocking(move || ytplaylists::remove_items(&core, id, &video_ids))
+}
+
+/// Adds songs to one of your YouTube playlists, finding your files on YouTube Music first.
+pub fn yt_add_songs(core: &Arc<Core>, id: i64, items: Vec<Item>) -> Res<ytplaylists::AddedSongs> {
+    let core = core.clone();
+    blocking(move || ytplaylists::add_songs(&core, id, &items))
+}
+
+pub fn mine_create(core: &Arc<Core>, name: String, items: Vec<Item>) -> Res<i64> {
+    let core = core.clone();
+    blocking(move || myplaylists::create(&core, &name, &items))
+}
+
+pub fn mine_rename(core: &Arc<Core>, id: i64, name: String) -> Res<()> {
+    let core = core.clone();
+    blocking(move || myplaylists::rename(&core, id, &name))
+}
+
+pub fn mine_remove(core: &Arc<Core>, id: i64) -> Res<()> {
+    let core = core.clone();
+    blocking(move || myplaylists::remove(&core, id))
+}
+
+pub fn mine_add(core: &Arc<Core>, id: i64, items: Vec<Item>) -> Res<myplaylists::Added> {
+    let core = core.clone();
+    blocking(move || myplaylists::add(&core, id, &items))
+}
+
+pub fn mine_remove_items(core: &Arc<Core>, id: i64, items: Vec<Item>) -> Res<()> {
+    let core = core.clone();
+    blocking(move || myplaylists::remove_items(&core, id, &items))
 }
 
 /// Downloads songs one after another as one background job.
@@ -617,6 +685,12 @@ pub fn yt_unlink(core: &Arc<Core>, forget_client: bool) -> Res<ytapi::AccountSta
 pub fn yt_my_playlists(core: &Arc<Core>) -> Res<Vec<ytapi::AccountPlaylist>> {
     let core = core.clone();
     blocking(move || if ytapi::linked(&core) { ytapi::my_playlists(&core) } else { ytweb::my_playlists(&core) })
+}
+
+/// The accounts of the browser's sign-in, and the one Playr uses.
+pub fn yt_web_accounts(core: &Arc<Core>) -> Res<ytweb::Accounts> {
+    let core = core.clone();
+    blocking(move || ytweb::accounts(&core))
 }
 
 pub fn yt_export_state(core: &Arc<Core>, playlist: i64) -> Res<ytplaylists::ExportState> {

@@ -95,6 +95,8 @@ pub struct Snapshot {
     pub scanning: bool,
     #[serde(skip)]
     pub index: HashMap<i64, usize>,
+    /// Playlists made by hand.
+    pub my_playlists: Vec<crate::myplaylists::MyPlaylistOut>,
     /// Playlists imported from YouTube.
     pub yt_playlists: Vec<crate::ytplaylists::YtPlaylistOut>,
     /// Folder playlists kept in sync with a copy on YouTube, by playlist id.
@@ -119,6 +121,10 @@ impl Snapshot {
 
     pub fn yt_playlist(&self, id: i64) -> Option<&crate::ytplaylists::YtPlaylistOut> {
         self.yt_playlists.iter().find(|p| p.id == id)
+    }
+
+    pub fn my_playlist(&self, id: i64) -> Option<&crate::myplaylists::MyPlaylistOut> {
+        self.my_playlists.iter().find(|p| p.id == id)
     }
 }
 
@@ -257,7 +263,7 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         drop(stmt);
         (rows, load_plays(&conn, None)?, load_aliases(&conn)?, load_playlists(&conn)?)
     };
-    let (yt_playlists, yt_exports, yt_sent) = {
+    let (my_playlists, yt_playlists, yt_exports, yt_sent) = {
         let conn = core.db.lock();
         let mut stmt = conn.prepare("SELECT playlist_id, yt_playlist_id, note FROM yt_exports")?;
         let exports = stmt
@@ -266,7 +272,7 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         let mut stmt = conn.prepare("SELECT playlist_id, track_id FROM yt_export_items")?;
         let sent = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<HashSet<(i64, i64)>>>()?;
         drop(stmt);
-        (crate::ytplaylists::load_all(&conn)?, exports, sent)
+        (crate::myplaylists::load_all(&conn)?, crate::ytplaylists::load_all(&conn)?, exports, sent)
     };
 
     let analyses: Vec<naming::Analysis> = rows.iter().map(|r| naming::analyze(file_stem(&r.file_name))).collect();
@@ -391,6 +397,7 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         aliases: alias_list,
         scanning: core.scanning.load(Ordering::SeqCst),
         index,
+        my_playlists,
         yt_playlists,
         yt_exports,
         yt_links,

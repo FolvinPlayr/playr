@@ -1,4 +1,6 @@
-//! Left side: library, folder playlists and YouTube playlists (each can be folded away), settings.
+//! Left side: library, folder playlists, custom mixes and YouTube playlists (each can be folded
+//! away), settings. Songs carried from a list drop onto custom mixes and onto your playlists on
+//! YouTube.
 
 use super::actions::{self, Action};
 use super::images::ImgKey;
@@ -6,7 +8,8 @@ use super::skin;
 use super::theme;
 use super::widgets;
 use super::{App, Route};
-use egui::{Align2, FontId, Pos2, RichText, Sense, Ui, Vec2};
+use crate::player::Item;
+use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 /// A section's heading: clicking the name folds the section away, and a "+" in front of the
 /// name shows it's folded; clicking either brings it back. While it's open `right` adds things
@@ -73,6 +76,35 @@ fn row_bg(ui: &Ui, rect: egui::Rect, active: bool, hovered: bool) {
     }
 }
 
+/// Whether songs are being carried: from a song list, or a song taken out of the queue.
+fn carrying(app: &App) -> bool {
+    // A radio station can't go on a playlist.
+    let station = app.queue_drag.and_then(|i| app.player.shown_queue().get(i)).is_some_and(|q| q.item.is_station());
+    app.song_drag.is_some() || (app.queue_drag.is_some() && app.queue_drag_out && !station)
+}
+
+/// The carried songs, let go on a playlist. A song from the queue stays in the queue too.
+fn take_carried(app: &mut App) -> Option<Vec<Item>> {
+    if let Some(items) = app.song_drag.take() {
+        return Some(items);
+    }
+    let i = app.queue_drag.take()?;
+    app.player.shown_queue().get(i).map(|q| vec![q.item.clone()])
+}
+
+/// While songs are carried over this row: outlines it when it takes them (`ok`), and tells the
+/// carried label what letting go does. True when they're let go here.
+fn drop_target(app: &mut App, ui: &Ui, rect: Rect, ok: bool, what: String) -> bool {
+    if !carrying(app) || !ui.rect_contains_pointer(rect) {
+        return false;
+    }
+    if ok {
+        ui.painter().rect_stroke(rect.shrink(1.0), 5, (2.0, theme::accent(&app.settings.accent).main), egui::StrokeKind::Inside);
+    }
+    app.song_drop = Some((what, ok));
+    ok && ui.input(|i| i.pointer.any_released())
+}
+
 /// Returns the panel's area.
 pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
     let lib = app.lib.clone();
@@ -95,6 +127,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                 ui.add_space(2.0);
                 nav(app, ui, "♪", "All songs", Some(lib.tracks().len()), Route::Songs);
                 nav(app, ui, "👥", "Bands", Some(lib.bands.iter().filter(|b| !b.unknown).count()), Route::Bands);
+                nav(app, ui, "📻", "Mixes n' Radio", None, Route::Mixes);
                 nav(app, ui, "📊", "Stats", None, Route::Stats);
                 ui.add_space(12.0);
             }
@@ -118,10 +151,8 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
             if folders_open {
                 ui.add_space(2.0);
             }
-            // Settings at the bottom, and the visualizer (a square as wide as the sidebar) above it.
-            let viz_h = if app.prefs.viz_open { ui.available_width() + 34.0 } else { 0.0 };
-            let bottom_h = 40.0 + viz_h;
-            let list_h = (ui.available_height() - bottom_h).max(40.0);
+            // Settings at the bottom.
+            let list_h = (ui.available_height() - 40.0).max(40.0);
             egui::ScrollArea::vertical().id_salt("playlists").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 if folders_open {
                     if lib.snap.playlists.is_empty() {
@@ -150,45 +181,116 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                         if resp.clicked() {
                             app.actions.push(Action::Go(Route::Playlist(p.id)));
                         }
+                        drop_target(app, ui, rect, false, "A folder playlist shows what's in its folders".into());
                         let id = p.id;
                         resp.on_hover_text(p.folders.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n"))
                             .context_menu(|ui| actions::playlist_menu(app, ui, id));
                     }
                     ui.add_space(12.0);
                 }
-                if app.settings.youtube_playlists {
-                    let count = Some(lib.snap.yt_playlists.len());
-                    let open = heading(app, ui, "youtube", "YOUTUBE PLAYLISTS", count, |app, ui| {
-                        if widgets::icon_button(ui, "＋", "Import a playlist from YouTube", 13.0, None).clicked() {
-                            app.actions.push(Action::YtImport);
-                        }
-                    });
-                    if open {
-                        ui.add_space(2.0);
-                        if lib.snap.yt_playlists.is_empty() {
-                            ui.label(RichText::new("Stream a YouTube playlist here; songs you have play from your files.").color(theme::text_3()).size(12.0));
-                            if ui.button("▶ Import from YouTube").clicked() {
-                                app.actions.push(Action::YtImport);
-                            }
-                        }
-                        for p in &lib.snap.yt_playlists {
-                            let active = app.route == Route::YtPlaylist(p.id);
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                            row_bg(ui, rect, active, resp.hovered());
-                            let art = egui::Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 3.0), Vec2::splat(28.0));
-                            let thumb = p.items.first().and_then(|i| i.thumbnail.clone()).map(ImgKey::Web);
-                            widgets::image_or_placeholder(ui, &mut app.images, thumb, art, &p.name, radius.min(4));
-                            let text = egui::Rect::from_min_max(rect.left_top() + Vec2::new(38.0, 0.0), rect.right_bottom() - Vec2::new(4.0, 0.0));
-                            let color = if active { theme::text() } else { theme::text_2() };
-                            widgets::clipped_text(ui, egui::Rect::from_min_max(text.min, text.max - Vec2::new(30.0, 0.0)), &p.name, egui::FontId::proportional(13.0), color);
-                            widgets::clipped_text_right(ui, text, &actions::fmt_num(p.items.len()), egui::FontId::proportional(11.0), theme::text_3());
-                            if resp.clicked() {
-                                app.actions.push(Action::Go(Route::YtPlaylist(p.id)));
-                            }
-                            let id = p.id;
-                            resp.on_hover_text("From YouTube — songs you have play from your files").context_menu(|ui| actions::yt_playlist_menu(app, ui, id));
+                let count = Some(lib.snap.my_playlists.len());
+                let open = heading(app, ui, "mine", "CUSTOM MIXES", count, |app, ui| {
+                    if widgets::icon_button(ui, "＋", "Make a mix, then drag songs onto it", 13.0, None).clicked() {
+                        app.actions.push(Action::MineNew(Vec::new()));
+                    }
+                });
+                if open {
+                    ui.add_space(2.0);
+                    if lib.snap.my_playlists.is_empty() && !carrying(app) {
+                        ui.label(RichText::new("Make your own mixes: drag songs onto them from any list.").color(theme::text_3()).size(12.0));
+                        if ui.button("＋ New mix").clicked() {
+                            app.actions.push(Action::MineNew(Vec::new()));
                         }
                     }
+                    for p in &lib.snap.my_playlists {
+                        let active = app.route == Route::MyPlaylist(p.id);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        row_bg(ui, rect, active, resp.hovered());
+                        let art = egui::Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 3.0), Vec2::splat(28.0));
+                        super::mylist::art(app, ui, p, art, radius.min(4));
+                        let text = egui::Rect::from_min_max(rect.left_top() + Vec2::new(38.0, 0.0), rect.right_bottom() - Vec2::new(4.0, 0.0));
+                        let color = if active { theme::text() } else { theme::text_2() };
+                        widgets::clipped_text(ui, egui::Rect::from_min_max(text.min, text.max - Vec2::new(30.0, 0.0)), &p.name, egui::FontId::proportional(13.0), color);
+                        widgets::clipped_text_right(ui, text, &actions::fmt_num(p.items.len()), egui::FontId::proportional(11.0), theme::text_3());
+                        if resp.clicked() {
+                            app.actions.push(Action::Go(Route::MyPlaylist(p.id)));
+                        }
+                        if drop_target(app, ui, rect, true, format!("Add to “{}”", p.name)) {
+                            if let Some(items) = take_carried(app) {
+                                app.actions.push(Action::MineAdd { id: p.id, items });
+                            }
+                        }
+                        let id = p.id;
+                        resp.context_menu(|ui| actions::mine_menu(app, ui, id));
+                    }
+                    // While songs are carried: one more row, to make a playlist out of them.
+                    if carrying(app) {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                        ui.painter().rect_stroke(rect.shrink(1.0), 5, (1.0, theme::border()), egui::StrokeKind::Inside);
+                        ui.painter().text(rect.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, "＋  New mix", FontId::proportional(13.0), theme::text_3());
+                        if drop_target(app, ui, rect, true, "Make a new mix with them".into()) {
+                            if let Some(items) = take_carried(app) {
+                                app.actions.push(Action::MineNew(items));
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+                let count = Some(lib.snap.yt_playlists.len());
+                let open = heading(app, ui, "youtube", "YOUTUBE PLAYLISTS", count, |app, ui| {
+                    if widgets::icon_button(ui, "＋", "Import a playlist from YouTube", 13.0, None).clicked() {
+                        app.actions.push(Action::YtImport);
+                    }
+                });
+                if open {
+                    ui.add_space(2.0);
+                    if lib.snap.yt_playlists.is_empty() {
+                        ui.label(RichText::new("Stream a YouTube playlist here; songs you have play from your files.").color(theme::text_3()).size(12.0));
+                        if ui.button("▶ Import from YouTube").clicked() {
+                            app.actions.push(Action::YtImport);
+                        }
+                    }
+                    for p in &lib.snap.yt_playlists {
+                        let active = app.route == Route::YtPlaylist(p.id);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        row_bg(ui, rect, active, resp.hovered());
+                        let art = egui::Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 3.0), Vec2::splat(28.0));
+                        let thumb = p.items.first().and_then(|i| i.thumbnail.clone()).map(ImgKey::Web);
+                        widgets::image_or_placeholder(ui, &mut app.images, thumb, art, &p.name, radius.min(4));
+                        let text = egui::Rect::from_min_max(rect.left_top() + Vec2::new(38.0, 0.0), rect.right_bottom() - Vec2::new(4.0, 0.0));
+                        let color = if active { theme::text() } else { theme::text_2() };
+                        widgets::clipped_text(ui, egui::Rect::from_min_max(text.min, text.max - Vec2::new(30.0, 0.0)), &p.name, egui::FontId::proportional(13.0), color);
+                        if app.yt_adding.contains_key(&p.id) {
+                            let spot = egui::Rect::from_center_size(text.right_center() - Vec2::new(8.0, 0.0), Vec2::splat(12.0));
+                            ui.put(spot, egui::Spinner::new().size(12.0)).on_hover_text("Adding songs on YouTube…");
+                        } else {
+                            widgets::clipped_text_right(ui, text, &actions::fmt_num(p.items.len()), egui::FontId::proportional(11.0), theme::text_3());
+                        }
+                        if resp.clicked() {
+                            app.actions.push(Action::Go(Route::YtPlaylist(p.id)));
+                        }
+                        let yours = p.editable && p.spotify().is_none();
+                        let what = if !yours {
+                            let whose = if p.spotify().is_some() { "It follows the playlist on Spotify" } else { "It isn't your playlist on YouTube" };
+                            format!("{whose}, so Playr can't add songs to it")
+                        } else if crate::ytplaylists::is_liked(&p.source_id) {
+                            "Like them on YouTube".to_string()
+                        } else {
+                            format!("Add to “{}” on YouTube", p.name)
+                        };
+                        if drop_target(app, ui, rect, yours, what) {
+                            if let Some(items) = take_carried(app) {
+                                app.actions.push(Action::YtAddSongs { id: p.id, items });
+                            }
+                        }
+                        let id = p.id;
+                        resp.on_hover_text("From YouTube — songs you have play from your files").context_menu(|ui| actions::yt_playlist_menu(app, ui, id));
+                    }
+                }
+                // Carrying songs near the top or bottom edge scrolls to the playlists out of view.
+                let view = ui.clip_rect();
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| carrying(app) && view.contains(*p)) {
+                    super::queue::edge_scroll(ui, view, p);
                 }
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -203,10 +305,6 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                     });
                 }
                 nav(app, ui, "⚙", "Settings", None, Route::Settings);
-                if app.prefs.viz_open {
-                    ui.add_space(6.0);
-                    super::viz::sidebar_block(app, ui);
-                }
             });
         })
         .response

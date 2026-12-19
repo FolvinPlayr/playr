@@ -28,9 +28,9 @@ pub struct Settings {
     /// Browser (or cookies.txt file) whose YouTube sign-in yt-dlp borrows when YouTube asks
     /// Playr to prove it isn't a bot, and to read private playlists. None = never sign in.
     pub youtube_sign_in: Option<String>,
-    /// Playlists from YouTube: imported ones in the sidebar, the search's Playlists tab,
-    /// exporting, and keeping them in sync. Off hides all of it; nothing is deleted.
-    pub youtube_playlists: bool,
+    /// Which of the sign-in's Google accounts (or brand channels) Playr uses. None = the first
+    /// one with a YouTube channel.
+    pub youtube_account: Option<YoutubeAccount>,
     /// Move the original to the recycle bin after converting to MP3.
     pub delete_original_after_convert: bool,
     /// Custom keyboard shortcuts: action id → key combos (empty = defaults).
@@ -56,13 +56,21 @@ impl Default for Settings {
             ytdlp_path: None,
             ffmpeg_path: None,
             youtube_sign_in: None,
-            youtube_playlists: true,
+            youtube_account: None,
             delete_original_after_convert: true,
             keybinds: Default::default(),
             skin: "default".into(),
             ui_zoom: 1.0,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YoutubeAccount {
+    /// `ytweb::Account::key`.
+    pub key: String,
+    /// "Folvin (@folvin)", for when it isn't signed in any more.
+    pub name: String,
 }
 
 pub fn mp3_quality_args(q: &str) -> Vec<String> {

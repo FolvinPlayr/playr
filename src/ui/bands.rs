@@ -1,6 +1,7 @@
 //! The band grid: pick a band and shuffle it, or mix several bands together.
 
 use super::actions::{self, plural, Action};
+use super::dialogs::Dialog;
 use super::theme;
 use super::widgets;
 use super::{App, Route};
@@ -25,6 +26,8 @@ pub struct BandsView {
     picked: BTreeSet<String>,
     show_all_merges: bool,
     pub focus_filter: bool,
+    /// Band being carried onto another one, to merge it there.
+    dragging: Option<String>,
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -125,19 +128,35 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let width = ui.available_width() - 8.0;
         let per_row = ((width + gap) / (cell.x + gap)).floor().max(1.0) as usize;
         let rows = bands.len().div_ceil(per_row);
+        let dragging = app.bands_view.dragging.clone();
+        // The band under the carried one, if any.
+        let mut target: Option<usize> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("bands").show_rows(ui, cell.y + gap, rows, |ui, range| {
+            if dragging.is_some() {
+                edge_scroll(ui);
+            }
             for r in range {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &bi in bands.iter().skip(r * per_row).take(per_row) {
                         let b = &lib.bands[bi];
-                        let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
+                        let sense = if b.unknown { Sense::click() } else { Sense::click_and_drag() };
+                        let (rect, resp) = ui.allocate_exact_size(cell, sense);
                         let art = egui::Rect::from_min_size(rect.min, Vec2::splat(card));
                         let picked = app.bands_view.picked.contains(&b.key);
                         // By pointer position, not resp.hovered(): the shuffle button on top takes the
                         // hover, which would hide the button, which gives the hover back… (blinking).
                         let over = ui.rect_contains_pointer(rect);
-                        if over || picked {
+                        let carried = dragging.as_deref() == Some(b.key.as_str());
+                        // Half the gap counts too, so there's no dead space between cards.
+                        let drop_here = dragging.is_some() && !carried && ui.rect_contains_pointer(rect.expand(gap / 2.0));
+                        if drop_here {
+                            target = Some(bi);
+                            ui.painter().rect_filled(rect.expand(5.0), radius + 3, theme::surface());
+                            if !b.unknown {
+                                ui.painter().rect_stroke(rect.expand(5.0), radius + 3, (2.0, accent.main), egui::StrokeKind::Inside);
+                            }
+                        } else if (over && dragging.is_none()) || picked {
                             ui.painter().rect_filled(rect.expand(5.0), radius + 3, if picked { accent.main.gamma_multiply(0.25) } else { theme::surface() });
                         }
                         widgets::mosaic(ui, &mut app.images, &b.covers, art, &b.key, radius);
@@ -146,7 +165,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.painter().text(art.right_top() + Vec2::new(-16.0, 16.0), Align2::CENTER_CENTER, "✓", FontId::proportional(13.0), Color32::WHITE);
                         }
                         // Shuffle button on hover.
-                        if over && !app.bands_view.mixing {
+                        if over && !app.bands_view.mixing && dragging.is_none() {
                             let c = art.right_bottom() + Vec2::new(-24.0, -24.0);
                             let fab = egui::Rect::from_center_size(c, Vec2::splat(36.0));
                             let fab_resp = ui.interact(fab, ui.scope_id().with(("fab", &b.key)), Sense::click());
@@ -166,6 +185,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         meta += &format!(" · ★ {:.1}", b.rating);
                         let meta_rect = egui::Rect::from_min_size(name_rect.left_bottom(), Vec2::new(card, 16.0));
                         widgets::clipped_text(ui, meta_rect, &meta, FontId::proportional(11.5), theme::text_3());
+                        if carried {
+                            ui.painter().rect_filled(rect.expand(5.0), radius + 3, theme::bg().gamma_multiply(0.6));
+                        }
+                        if resp.drag_started() && !b.unknown && !app.bands_view.mixing {
+                            app.bands_view.dragging = Some(b.key.clone());
+                        }
                         if resp.clicked() {
                             if app.bands_view.mixing {
                                 if !app.bands_view.picked.remove(&b.key) {
@@ -176,13 +201,80 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         let key = b.key.clone();
-                        resp.on_hover_text(&b.name).context_menu(|ui| actions::band_menu(app, ui, &key));
+                        // No name tooltip while carrying, or under a dialog: after resting on the drop
+                        // target it would pop up on letting go (a new dialog doesn't block the pointer
+                        // on its first frame) and then stay over the merge dialog.
+                        let resp = if dragging.is_none() && !app.dialogs.is_open() { resp.on_hover_text(&b.name) } else { resp };
+                        resp.context_menu(|ui| actions::band_menu(app, ui, &key));
                     }
                 });
                 ui.add_space(gap - ui.spacing().item_spacing.y);
             }
         });
+        if let Some(from) = dragging {
+            drop_band(app, ui.ctx(), &lib, &from, target);
+        }
     });
+}
+
+/// While a band is carried: a label follows the pointer, saying what letting go would do. Letting
+/// go on another band asks before merging; anywhere else (or Esc) puts it back.
+fn drop_band(app: &mut App, ctx: &egui::Context, lib: &crate::model::Library, from: &str, target: Option<usize>) {
+    let target = target.map(|bi| &lib.bands[bi]);
+    let (down, released, esc) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
+    let Some(f) = lib.band(from).filter(|_| down && !esc) else {
+        app.bands_view.dragging = None;
+        if let Some(t) = target.filter(|t| released && !esc && !t.unknown && lib.band(from).is_some()) {
+            app.dialogs.push(Dialog::MergeConfirm { from: from.to_string(), into: t.key.clone() });
+        }
+        return;
+    };
+    let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+    let refused = target.is_some_and(|t| t.unknown);
+    let sub = match target {
+        Some(t) if t.unknown => "Songs without a band can't take in another band".to_string(),
+        Some(t) => format!("Merge into {}", t.name),
+        None => "Drop it on another band to merge them".to_string(),
+    };
+    ctx.set_cursor_icon(if refused { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::Grabbing });
+    egui::Area::new(egui::Id::unique("band-drag-ghost"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(p + Vec2::new(12.0, -14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).fill(theme::surface_3()).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                ui.set_max_width(280.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    widgets::mosaic(ui, &mut app.images, &f.covers, r, &f.key, 4);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&f.name).strong()).truncate());
+                        let color = if refused { theme::warn() } else { theme::text_3() };
+                        ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(color)).truncate());
+                    });
+                });
+            });
+        });
+}
+
+/// Holding a carried band near the top or bottom edge of the grid scrolls it, faster the closer.
+fn edge_scroll(ui: &Ui) {
+    let Some(p) = ui.ctx().pointer_hover_pos() else { return };
+    let view = ui.clip_rect();
+    if !view.x_range().contains(p.x) {
+        return;
+    }
+    let zone = 48.0;
+    let push = if p.y < view.top() + zone {
+        (view.top() + zone - p.y) / zone
+    } else if p.y > view.bottom() - zone {
+        -(p.y - view.bottom() + zone) / zone
+    } else {
+        return;
+    };
+    let dt = ui.input(|i| i.stable_dt).min(0.05);
+    ui.scroll_with_delta_animation(Vec2::new(0.0, push.clamp(-1.0, 1.0) * 900.0 * dt), egui::style::ScrollAnimation::none());
+    ui.ctx().request_repaint();
 }
 
 fn merge_suggestions(app: &mut App, ui: &mut Ui) {

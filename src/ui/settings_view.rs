@@ -7,7 +7,9 @@ use super::skin;
 use super::widgets::{self, split_row};
 use super::{App, Route};
 use crate::api;
+use crate::settings::YoutubeAccount;
 use crate::tools::ToolStatus;
+use crate::ytweb::{Account, Accounts};
 use egui::{Color32, RichText, Ui};
 use serde_json::json;
 
@@ -19,6 +21,8 @@ pub struct SettingsView {
     /// Installed browsers Playr can borrow a YouTube sign-in from, as (key, name).
     browsers: Vec<(String, String)>,
     sign_in_test: Option<String>,
+    /// The sign-in's accounts; None while they're looked up.
+    web_accounts: Option<Result<Accounts, String>>,
     account: Option<crate::ytapi::AccountStatus>,
     /// What's being done with the account right now ("Waiting for you in the browser…").
     account_busy: Option<String>,
@@ -31,6 +35,76 @@ pub fn opened(app: &mut App) {
     app.settings_view.browsers = crate::youtube::sign_in_browsers();
     check_tools(app);
     app.run(api::yt_account, |app, st| app.settings_view.account = Some(st));
+    load_web_accounts(app);
+}
+
+fn load_web_accounts(app: &mut App) {
+    app.settings_view.web_accounts = None;
+    if app.settings.youtube_sign_in.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        app.spawn_core(api::yt_web_accounts, |app, r| app.settings_view.web_accounts = Some(r));
+    }
+}
+
+/// Saves the sign-in choice, then looks up its accounts.
+fn set_sign_in(app: &mut App, choice: Option<String>) {
+    app.settings_view.sign_in_test = None;
+    app.settings_view.web_accounts = None;
+    app.run(move |core| api::update_settings(core, json!({ "youtubeSignIn": choice })), |app, s| {
+        app.set_settings(s);
+        load_web_accounts(app);
+    });
+}
+
+/// A dropdown of the sign-in's accounts. Returns the one picked.
+pub(super) fn account_picker(ui: &mut Ui, id: &str, accounts: &Accounts, chosen: Option<&YoutubeAccount>, width: f32) -> Option<Account> {
+    let selected = match accounts.active.as_ref().and_then(|k| accounts.list.iter().find(|a| &a.key == k)) {
+        Some(a) => a.label(),
+        None => chosen.map(|c| format!("{} (not signed in)", c.name)).unwrap_or_default(),
+    };
+    let mut pick = None;
+    egui::ComboBox::from_id_salt(id).selected_text(selected).width(width).show_ui(ui, |ui| {
+        for a in &accounts.list {
+            let text = if a.has_channel { a.label() } else { format!("{} · no YouTube channel", a.label()) };
+            if ui.selectable_label(accounts.active.as_ref() == Some(&a.key), text).clicked() {
+                pick = Some(a.clone());
+            }
+        }
+    });
+    pick
+}
+
+/// Makes Playr use `a` from now on, then runs `then`.
+pub(super) fn choose_account(app: &mut App, a: &Account, then: impl FnOnce(&mut App) + Send + 'static) {
+    let patch = json!({ "youtubeAccount": YoutubeAccount { key: a.key.clone(), name: a.label() } });
+    app.run(move |core| api::update_settings(core, patch), |app, s| {
+        app.set_settings(s);
+        then(app);
+    });
+}
+
+fn youtube_web_account(app: &mut App, ui: &mut Ui) {
+    let accounts = match &app.settings_view.web_accounts {
+        None => {
+            ui.spinner();
+            ui.label(RichText::new("Looking for accounts…").color(theme::text_3()));
+            return;
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e.as_str()).size(12.0).color(theme::bad())).wrap());
+            if ui.small_button("Try again").clicked() {
+                load_web_accounts(app);
+            }
+            return;
+        }
+        Some(Ok(accounts)) => accounts.clone(),
+    };
+    if let Some(a) = account_picker(ui, "youtubeAccount", &accounts, app.settings.youtube_account.as_ref(), 240.0) {
+        app.settings_view.sign_in_test = None;
+        if let Some(Ok(accounts)) = &mut app.settings_view.web_accounts {
+            accounts.active = Some(a.key.clone());
+        }
+        choose_account(app, &a, |_| {});
+    }
 }
 
 /// Runs an account call, showing `busy` meanwhile and the outcome afterwards.
@@ -211,15 +285,13 @@ fn youtube_sign_in(app: &mut App, ui: &mut Ui, current: Option<&str>) {
         if ui.selectable_label(false, "cookies.txt file…").on_hover_text("Cookies exported from a browser with a cookies.txt extension").clicked() {
             app.spawn(|| api::pick_file(Some("Choose a cookies.txt file".into()), false), |app, p| {
                 if let Some(p) = p {
-                    app.settings_view.sign_in_test = None;
-                    app.update_settings(json!({ "youtubeSignIn": p }));
+                    set_sign_in(app, Some(p));
                 }
             });
         }
     });
     if let Some(choice) = pick {
-        app.settings_view.sign_in_test = None;
-        app.update_settings(json!({ "youtubeSignIn": choice }));
+        set_sign_in(app, choice);
     }
     if let Some(choice) = current {
         if app.has_ytdlp && ui.button("Test").on_hover_text("Ask YouTube for one song, signed in").clicked() {
@@ -480,13 +552,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             section(ui, "YouTube", "", |ui| {
                 row(
                     ui,
-                    "YouTube playlists",
-                    "Import playlists from YouTube and keep them in sync, and export folder playlists to YouTube. \
-                     Off hides all of that (nothing is deleted); searching YouTube Music still works.",
-                    |ui| toggle(app, ui, "youtubePlaylists", s.youtube_playlists),
-                );
-                row(
-                    ui,
                     "Sign-in",
                     "Borrow your YouTube login from this browser (be signed in to YouTube there): to import your playlists, private ones \
                      and Liked music too, and to export playlists to YouTube. Playback uses it only when YouTube wants proof Playr isn't a bot.",
@@ -494,6 +559,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 );
                 if let Some(out) = &app.settings_view.sign_in_test {
                     ui.add(egui::Label::new(RichText::new(out).size(12.0).color(theme::text_2())).wrap());
+                }
+                if s.youtube_sign_in.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    row(
+                        ui,
+                        "Account",
+                        "A browser can be signed in to several Google accounts. Playr uses this one for your playlists, Liked music and exports.",
+                        |ui| youtube_web_account(app, ui),
+                    );
                 }
                 ui.add_space(6.0);
                 let official = |app: &mut App, ui: &mut Ui| {
@@ -509,14 +582,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.add_space(6.0);
                     youtube_account(app, ui, accent.main);
                 };
-                // The official API is only for playlists and exports.
                 let linked = app.settings_view.account.as_ref().is_some_and(|a| a.linked);
-                if s.youtube_playlists && linked {
+                if linked {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label("Official API");
                     official(app, ui);
-                } else if s.youtube_playlists {
+                } else {
                     egui::CollapsingHeader::new(RichText::new("Or use YouTube's official API instead").size(12.0))
                         .id_salt("yt-official-api")
                         .show(ui, |ui| official(app, ui));
