@@ -129,7 +129,7 @@ const NOISE_WORDS: &[&str] = &[
 ];
 
 /// Lower-case words: letters and digits only ("Don't Stop" → ["dont", "stop"]).
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     let mut out = String::new();
     for c in norm(s).chars() {
         if c.is_alphanumeric() {
@@ -308,7 +308,7 @@ struct Cand {
 
 const MB_UA: &str = "Playr/1.0 (desktop music player)";
 
-fn get_json(url: &str, query: &[(&str, &str)], user_agent: Option<&str>) -> Result<Value> {
+pub(crate) fn get_json(url: &str, query: &[(&str, &str)], user_agent: Option<&str>) -> Result<Value> {
     let mut req = youtube::agent().get(url);
     if let Some(ua) = user_agent {
         req = req.header("User-Agent", ua);

@@ -20,20 +20,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(margin))
         .show(ui, |ui| {
             skin::panel_board(ui, margin);
+            let lyrics = app.prefs.queue_lyrics;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Queue").size(16.0).strong());
+                ui.label(RichText::new(if lyrics { "Lyrics" } else { "Queue" }).size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::icon_button(ui, "✕", "Close queue", 13.0, None).clicked() {
                         app.prefs.queue_open = false;
                         app.save_prefs();
                     }
+                    let tip = if lyrics { "Back to the queue" } else { "Show the playing song's lyrics here" };
+                    if ui.add(egui::Button::new("🎤  Lyrics").selected(lyrics)).on_hover_text(tip).clicked() {
+                        app.prefs.queue_lyrics = !lyrics;
+                        app.queue_scroll = lyrics;
+                        app.save_prefs();
+                    }
                     let n = app.player.shown_queue().len();
                     let upcoming = app.player.shown_index().map(|i| n.saturating_sub(i + 1)).unwrap_or(0);
-                    if upcoming > 0 && ui.small_button("Clear").on_hover_text("Remove the songs after the current one").clicked() {
-                        app.player.clear_upcoming();
+                    if !lyrics && upcoming > 0 {
+                        // Just the icon when the panel is too narrow for the word.
+                        let label = if ui.available_width() < 130.0 { "🗑" } else { "🗑  Clear" };
+                        if ui.button(label).on_hover_text("Remove the songs after the current one").clicked() {
+                            app.player.clear_upcoming();
+                        }
                     }
                 });
             });
+            if lyrics {
+                super::lyrics::show(app, ui);
+                return;
+            }
             if let Some(c) = app.player.shown_context() {
                 ui.label(RichText::new(format!("Playing from {}", c.label)).color(theme::text_3()).size(12.0));
             }
@@ -64,8 +79,8 @@ fn radio_row(app: &mut App, ui: &mut egui::Ui) {
     let fill = if on { accent.main.gamma_multiply(0.22) } else if over { theme::hover() } else { theme::surface() };
     ui.painter().rect_filled(rect, 6, fill);
     let art = Rect::from_min_size(rect.left_top() + Vec2::new(5.0, 5.0), Vec2::splat(34.0));
-    match &st.image {
-        Some(url) => widgets::image_or_placeholder(ui, &mut app.images, Some(super::images::ImgKey::Web(url.clone())), art, &st.name, 3),
+    match super::mixes::station_picture(app, &st) {
+        Some(key) => widgets::image_or_placeholder(ui, &mut app.images, Some(key), art, &st.name, 3),
         None => super::mixes::station_art(ui, art, &st.name),
     }
     // What's on: the station's song, the radio's song, or how to turn it on.
@@ -215,7 +230,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                     lib.track(*id).map(|t| t.duration).unwrap_or(0.0),
                 ),
                 Item::Online(o) => (o.thumbnail.clone().map(super::images::ImgKey::Web), o.duration.unwrap_or(0.0)),
-                Item::Station(s) => (s.image.clone().map(super::images::ImgKey::Web), 0.0),
+                Item::Station(s) => (super::mixes::station_picture(app, s), 0.0),
             };
             let live = q.item.is_station();
             let art = Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 4.0), Vec2::splat(32.0));

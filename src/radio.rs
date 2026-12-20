@@ -5,12 +5,14 @@
 
 use crate::app_state::Core;
 use crate::player::OnlineItem;
-use crate::{db, shazam, youtube};
+use crate::{db, shazam, tags, util, youtube};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Duration;
 
-pub const SLOTS: usize = 4;
+/// The most radio slots Settings lets the page have.
+pub const MAX_SLOTS: usize = 100;
 const KV: &str = "radio_slots";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -23,6 +25,9 @@ pub struct Station {
     #[serde(rename = "source")]
     pub kind: Kind,
     pub image: Option<String>,
+    /// A picture the user chose for the slot (a file in `art_dir`), shown instead of `image`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -54,14 +59,40 @@ impl Station {
     }
 }
 
+/// The saved slots. Slots past the number Settings asks for are kept (they show again when the
+/// number goes back up); empty ones at the end aren't saved.
 pub fn load(core: &Core) -> Vec<Option<Station>> {
-    let mut slots: Vec<Option<Station>> = db::kv_get(&core.db.lock(), KV).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-    slots.resize(SLOTS, None);
-    slots
+    db::kv_get(&core.db.lock(), KV).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
 pub fn save(core: &Core, slots: &[Option<Station>]) -> Result<()> {
-    db::kv_set(&core.db.lock(), KV, &serde_json::to_string(slots)?)
+    let used = slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    db::kv_set(&core.db.lock(), KV, &serde_json::to_string(&slots[..used])?)
+}
+
+fn art_dir(core: &Core) -> PathBuf {
+    core.data_dir.join("radio-art")
+}
+
+/// Where a slot's own picture is kept.
+pub fn art_path(core: &Core, name: &str) -> String {
+    util::path_str(&art_dir(core).join(name))
+}
+
+/// Keeps a copy of a picture chosen for a station (not squared: radio cards are wide) and
+/// returns its file name.
+pub fn save_art(core: &Core, picked: &str) -> Result<String> {
+    let bytes = std::fs::read(picked).context("couldn't read that picture")?;
+    let jpeg = tags::to_cover_jpeg(&bytes, 960, false)?;
+    // A new name each time, so the old picture isn't still shown from memory.
+    let name = format!("{:016x}.jpg", util::hash64(format!("{picked}|{:?}", std::time::SystemTime::now()).as_bytes()) ^ util::hash64(&jpeg));
+    std::fs::create_dir_all(art_dir(core))?;
+    std::fs::write(art_dir(core).join(&name), jpeg)?;
+    Ok(name)
+}
+
+pub fn remove_art(core: &Core, name: &str) {
+    let _ = std::fs::remove_file(art_dir(core).join(name));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -123,7 +154,7 @@ pub fn probe(core: &Core, link: &str) -> Result<Station> {
             if !live {
                 bail!("That page doesn't have a live stream on it right now");
             }
-            Ok(Station { name: first_of(&[&title, &channel, &host(&link)]), link, kind: Kind::Live, image })
+            Ok(Station { name: first_of(&[&title, &channel, &host(&link)]), link, kind: Kind::Live, image, art: None })
         }
     }
 }
@@ -162,7 +193,7 @@ fn probe_youtube(core: &Core, link: &str) -> Result<Station> {
         let dl = youtube::YtDlp::from_core(core)?;
         let (live, title, channel, image) = youtube::link_info(&dl, &format!("https://www.youtube.com/watch?v={v}"))?;
         if live {
-            return Ok(Station { link: link.to_string(), name: first_of(&[&title, &channel]), kind: Kind::Live, image });
+            return Ok(Station { link: link.to_string(), name: first_of(&[&title, &channel]), kind: Kind::Live, image, art: None });
         }
         // An ordinary song or video: the radio that starts from it.
         return youtube_radio(link, format!("RDAMVM{v}"), Some(v.clone()), None);
@@ -177,7 +208,7 @@ fn probe_youtube(core: &Core, link: &str) -> Result<Station> {
     if !live {
         bail!("That channel isn't live right now");
     }
-    Ok(Station { link: link.to_string(), name: first_of(&[&title, &channel]), kind: Kind::Live, image })
+    Ok(Station { link: link.to_string(), name: first_of(&[&title, &channel]), kind: Kind::Live, image, art: None })
 }
 
 fn youtube_radio(link: &str, list: String, video: Option<String>, seed_name: Option<String>) -> Result<Station> {
@@ -187,7 +218,7 @@ fn youtube_radio(link: &str, list: String, video: Option<String>, seed_name: Opt
         Some(n) => format!("{n} radio"),
         None => format!("{} radio", first.title),
     };
-    Ok(Station { link: link.to_string(), name, kind: Kind::YouTube { list, video }, image: first.thumbnail_large.clone() })
+    Ok(Station { link: link.to_string(), name, kind: Kind::YouTube { list, video }, image: first.thumbnail_large.clone(), art: None })
 }
 
 fn probe_agent() -> ureq::Agent {
@@ -207,7 +238,7 @@ fn probe_http(url: &str, depth: u32) -> Result<Option<Station>> {
         Ok(r) => r,
         // Old Shoutcast servers answer "ICY 200 OK", which isn't HTTP: ffmpeg reads those.
         Err(e) if matches!(e, ureq::Error::Protocol(_)) => {
-            return Ok(Some(Station { link: url.to_string(), name: host(url), kind: Kind::Ffmpeg { url: url.to_string() }, image: None }));
+            return Ok(Some(Station { link: url.to_string(), name: host(url), kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
         }
         Err(e) => bail!("couldn't reach that address ({e})"),
     };
@@ -224,7 +255,7 @@ fn probe_http(url: &str, depth: u32) -> Result<Option<Station>> {
     if playlist {
         let text = resp.into_body().with_config().limit(512 * 1024).read_to_string().context("couldn't read the playlist")?;
         if text.contains("#EXT-X-") {
-            return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None }));
+            return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
         }
         let entries = playlist_entries(&text);
         if depth >= 2 {
@@ -240,10 +271,10 @@ fn probe_http(url: &str, depth: u32) -> Result<Option<Station>> {
     }
     let audio = ct.starts_with("audio/") || ct.contains("ogg") || ct.contains("aac") || ct.contains("mpeg") || header("icy-metaint").is_some();
     if audio {
-        return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Stream { url: url.to_string() }, image: None }));
+        return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Stream { url: url.to_string() }, image: None, art: None }));
     }
     if ct.contains("mp2t") || ct.contains("octet-stream") {
-        return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None }));
+        return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
     }
     Ok(None)
 }
@@ -351,13 +382,18 @@ mod tests {
 
     #[test]
     fn stations_in_the_saved_queue() {
-        let st = Station { link: "https://a.example/radio.mp3".into(), name: "A".into(), kind: Kind::Stream { url: "https://a.example/radio.mp3".into() }, image: None };
+        let st = Station { link: "https://a.example/radio.mp3".into(), name: "A".into(), kind: Kind::Stream { url: "https://a.example/radio.mp3".into() }, image: None, art: None };
         let item = crate::player::Item::Station(st.clone());
         let json = serde_json::to_string(&item).unwrap();
         assert_eq!(serde_json::from_str::<crate::player::Item>(&json).unwrap(), item, "{json}");
         let yt = Station { kind: Kind::YouTube { list: "RDAMVMx".into(), video: Some("x".into()) }, ..st };
         let json = serde_json::to_string(&vec![Some(yt.clone()), None]).unwrap();
-        assert_eq!(serde_json::from_str::<Vec<Option<Station>>>(&json).unwrap(), vec![Some(yt), None]);
+        assert!(!json.contains("\"art\""), "{json}");
+        assert_eq!(serde_json::from_str::<Vec<Option<Station>>>(&json).unwrap(), vec![Some(yt.clone()), None]);
+        // A picture of the user's own is kept with the slot.
+        let own = Station { art: Some("0123456789abcdef.jpg".into()), ..yt };
+        let json = serde_json::to_string(&own).unwrap();
+        assert_eq!(serde_json::from_str::<Station>(&json).unwrap(), own, "{json}");
     }
 
     #[test]

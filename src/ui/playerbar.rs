@@ -36,8 +36,14 @@ pub fn show(app: &mut App, ui: &mut Ui) -> (Rect, [(f32, f32); 2]) {
         .show(ui, |ui| {
             skin::panel_board(ui, margin);
             let full = ui.available_rect_before_wrap();
-            let left_w = (full.width() * 0.27).clamp(200.0, 360.0);
-            let right_w = 250.0;
+            let left_w = (full.width() * 0.27).clamp(if full.width() < 700.0 { 175.0 } else { 200.0 }, 360.0);
+            // Narrower windows get a shorter volume slider and no typed percentage; the
+            // narrowest only the mute button (scrolling over it still changes the volume).
+            let (right_w, vol) = match full.width() {
+                w if w >= 900.0 => (340.0, (true, 90.0)),
+                w if w >= 700.0 => (262.0, (false, 60.0)),
+                _ => (190.0, (false, 0.0)),
+            };
             let left = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
             let right = Rect::from_min_max(Pos2::new(full.right() - right_w, full.top()), full.max);
             let center = Rect::from_min_max(Pos2::new(left.right() + 12.0, full.top()), Pos2::new(right.left() - 12.0, full.bottom()));
@@ -47,7 +53,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> (Rect, [(f32, f32); 2]) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| now_playing(app, ui));
             ui.scope_builder(egui::UiBuilder::new().max_rect(center), |ui| transport(app, ui));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                right_side(app, ui)
+                right_side(app, ui, vol)
             });
             if pad == 0 {
                 ui.painter().line_segment([full.left_top() - Vec2::new(12.0, 5.0), full.right_top() + Vec2::new(12.0, -5.0)], (1.0, theme::border()));
@@ -85,33 +91,66 @@ fn now_playing(app: &mut App, ui: &mut Ui) {
             if title_resp.clicked() {
                 show_playing(app);
             }
-            ui.horizontal(|ui| {
-                if !band.is_empty() {
-                    let resp = ui.add(egui::Label::new(RichText::new(&band).color(theme::text_2()).size(12.5)).sense(Sense::click()).truncate());
-                    let key = crate::naming::band_key(&band);
-                    if matches!(item, Item::Local { .. }) && app.lib.band(&key).is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        app.actions.push(Action::Go(Route::Band(key)));
-                    }
-                }
-                match &item {
-                    Item::Local { id } => {
-                        if let Some(t) = app.lib.track(*id) {
-                            let rating = t.stats.rating;
-                            if let Some(v) = widgets::stars(ui, rating, 11.0, true) {
-                                app.actions.push(Action::Rate { ids: vec![*id], rating: Some(v as f64) });
-                            }
-                        }
-                    }
-                    Item::Online(_) => {
-                        widgets::pill(ui, "YouTube Music", theme::bad()).on_hover_text("Streaming from YouTube Music");
-                    }
-                    Item::Station(s) => {
-                        widgets::pill(ui, "LIVE", theme::bad()).on_hover_text(format!("{} — {}", s.kind_label(), s.link));
-                    }
-                }
-            });
+            ui.horizontal(|ui| song_line(app, ui, &item, &band, true));
         });
     });
+}
+
+const SAVE: (&str, &str) = ("⬇", "Save");
+
+/// The line under the playing song's title: its band (click: the band's page), then its stars,
+/// or what it is (YouTube Music / LIVE, when `pills`) and what can be done with it: Save, or
+/// Identify Song. The band is cut short so the rest always keeps its room.
+pub fn song_line(app: &mut App, ui: &mut Ui, item: &Item, band: &str, pills: bool) {
+    let gap = ui.spacing().item_spacing.x;
+    let (pill, chip) = match item {
+        Item::Local { .. } => (None, None),
+        Item::Online(_) => (Some("YouTube Music"), Some(SAVE)),
+        Item::Station(_) => (Some("LIVE"), Some(super::mixes::IDENTIFY)),
+    };
+    let chip_w = chip.map_or(0.0, |c| widgets::chip_width(ui, c) + gap);
+    // The pill is the first to go when there's no room for it.
+    let pill = pill.filter(|p| pills && ui.available_width() - chip_w - widgets::pill_width(ui, p) - gap >= 40.0);
+    let after = match item {
+        Item::Local { .. } => 11.0 * 5.0 + 4.0 + gap,
+        _ => chip_w + pill.map_or(0.0, |p| widgets::pill_width(ui, p) + gap),
+    };
+    if !band.is_empty() {
+        let w = (ui.available_width() - after).max(20.0);
+        let resp = ui
+            .allocate_ui(Vec2::new(w, 18.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(band).color(theme::text_2()).size(12.5)).sense(Sense::click()).truncate())
+            })
+            .inner;
+        let key = crate::naming::band_key(band);
+        if matches!(item, Item::Local { .. }) && app.lib.band(&key).is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            app.actions.push(Action::Go(Route::Band(key)));
+        }
+    }
+    match item {
+        Item::Local { id } => {
+            if let Some(t) = app.lib.track(*id) {
+                let rating = t.stats.rating;
+                if let Some(v) = widgets::stars(ui, rating, 11.0, true) {
+                    app.actions.push(Action::Rate { ids: vec![*id], rating: Some(v as f64) });
+                }
+            }
+        }
+        Item::Online(o) => {
+            if let Some(p) = pill {
+                widgets::pill(ui, p, theme::bad()).on_hover_text("Streaming from YouTube Music");
+            }
+            if widgets::chip(ui, SAVE, "Save this song to a folder", None).clicked() {
+                app.actions.push(Action::Download(o.clone()));
+            }
+        }
+        Item::Station(s) => {
+            if let Some(p) = pill {
+                widgets::pill(ui, p, theme::bad()).on_hover_text(format!("{} — {}", s.kind_label(), s.link));
+            }
+            super::mixes::identify_chip(app, ui);
+        }
+    }
 }
 
 /// Title and second line of what's playing. A station: the song on air (when it says), and
@@ -135,7 +174,7 @@ pub fn current_art(app: &App) -> Option<(Option<ImgKey>, String)> {
             actions::item_title(&app.lib, item).0,
         ),
         Item::Online(o) => (o.thumbnail.clone().map(ImgKey::Web), o.title.clone()),
-        Item::Station(s) => (s.image.clone().map(ImgKey::Web), s.name.clone()),
+        Item::Station(s) => (super::mixes::station_picture(app, s), s.name.clone()),
     })
 }
 
@@ -348,10 +387,12 @@ fn time_label(ui: &mut Ui, text: String) {
     widgets::paint_ink_centered(ui, galley, rect.center(), theme::text_3());
 }
 
-fn right_side(app: &mut App, ui: &mut Ui) {
+/// Always the same buttons, in groups: radio │ visualizer, queue, mini player │ volume (laid
+/// out right to left). `vol`: the volume's typed % box and slider width (see `volume`).
+fn right_side(app: &mut App, ui: &mut Ui, vol: (bool, f32)) {
     let accent = theme::accent(&app.settings.accent);
-    volume(app, ui, true, 96.0);
-    ui.add_space(8.0);
+    volume(app, ui, vol.0, vol.1);
+    widgets::divider(ui);
     if icon_button(ui, "🗗", "Mini player (Ctrl+M)", 14.0, None).clicked() {
         super::mini::toggle(app);
     }
@@ -371,16 +412,11 @@ fn right_side(app: &mut App, ui: &mut Ui) {
         }
     }
     viz_button(app, ui);
+    widgets::divider(ui);
     super::mixes::radio_button(app, ui);
-    super::mixes::identify_button(app, ui);
-    if let Some(Item::Online(o)) = app.player.current().map(|q| q.item.clone()) {
-        if icon_button(ui, "⬇", "Save this song to a folder", 15.0, None).clicked() {
-            app.actions.push(Action::Download(o));
-        }
-    }
 }
 
-pub fn viz_button(app: &mut App, ui: &mut Ui) {
+fn viz_button(app: &mut App, ui: &mut Ui) {
     let accent = theme::accent(&app.settings.accent);
     let v_on = app.prefs.viz_open;
     if icon_button(ui, "📶", "Visualizer (V)", 14.0, if v_on { Some(accent.text) } else { None }).clicked() {
@@ -389,8 +425,8 @@ pub fn viz_button(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Volume, laid out right to left: the typed % box (if `with_text`), the slider, the mute
-/// button. Scrolling over any of them changes the volume.
+/// Volume, laid out right to left: the typed % box (if `with_text`), the slider (unless
+/// `slider_w` is 0), the mute button. Scrolling over any of them changes the volume.
 pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
     let vol = app.player.volume;
     let muted = app.player.muted;
@@ -410,28 +446,34 @@ pub fn volume(app: &mut App, ui: &mut Ui, with_text: bool, slider_w: f32) {
         area = resp.rect;
     }
     let mut v = if muted { 0.0 } else { vol };
-    let r = match skin::get() {
-        Some(sk) => skinned_slider(ui, &sk, &mut v, MAX_VOLUME, slider_w),
-        None => {
-            let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
-            // Natural height (interact_size): squeezing it shorter pushes it down out of line.
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = slider_w;
-                ui.add(slider)
-            })
-            .inner
+    let mut tip = (if muted { "Unmute (M)" } else { "Mute (M)" }).to_string();
+    if slider_w > 0.0 {
+        let r = match skin::get() {
+            Some(sk) => skinned_slider(ui, &sk, &mut v, MAX_VOLUME, slider_w),
+            None => {
+                let slider = egui::Slider::new(&mut v, 0.0..=MAX_VOLUME).show_value(false).trailing_fill(true);
+                // Natural height (interact_size): squeezing it shorter pushes it down out of line.
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = slider_w;
+                    ui.add(slider)
+                })
+                .inner
+            }
+        };
+        let r = if with_text { r } else { r.on_hover_text(format!("Volume {}%", (vol * 100.0).round())) };
+        if r.changed() {
+            app.player.set_volume(v);
         }
-    };
-    let r = if with_text { r } else { r.on_hover_text(format!("Volume {}%", (vol * 100.0).round())) };
-    if r.changed() {
-        app.player.set_volume(v);
+        area = area.union(r.rect);
+    } else {
+        tip = format!("Volume {}% (scroll to change)\n{tip}", (vol * 100.0).round());
     }
     let icon = if muted || vol == 0.0 { "🔇" } else if vol < 0.5 { "🔉" } else { "🔊" };
-    let mute = icon_button(ui, icon, if muted { "Unmute (M)" } else { "Mute (M)" }, 15.0, if vol > 1.0 && !muted { Some(theme::warn()) } else { None });
+    let mute = icon_button(ui, icon, &tip, 15.0, if vol > 1.0 && !muted { Some(theme::warn()) } else { None });
     if mute.clicked() {
         app.player.toggle_mute();
     }
-    let area = area.union(mute.rect).union(r.rect);
+    let area = area.union(mute.rect);
     if ui.rect_contains_pointer(area) {
         let notches: f32 = ui.input(|i| {
             i.events

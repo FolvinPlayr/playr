@@ -1388,6 +1388,26 @@ pub fn default_file_name(core: &Core, artist: &str, title: &str) -> String {
 // Artists and radio (for Mixes n' Radio)
 
 const YTM_NEXT: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+
+/// The lyrics YouTube Music shows on a song's Lyrics tab (plain text, no times), and who
+/// provides them ("Musixmatch"). None when the song has no lyrics there.
+pub fn lyrics(video_id: &str) -> Result<Option<(String, String)>> {
+    let page = ytm_post(YTM_NEXT, &json!({ "context": ytm_context(), "videoId": video_id }), "song page")?;
+    let mut tabs = Vec::new();
+    collect_key(&page, "tabRenderer", &mut tabs);
+    let Some(id) = tabs.iter().find_map(|t| t["endpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| id.starts_with("MPLY"))) else {
+        return Ok(None);
+    };
+    let tab = ytm_post(YTM_BROWSE, &json!({ "context": ytm_context(), "browseId": id }), "lyrics")?;
+    let Some(shelf) = find_key(&tab, "musicDescriptionShelfRenderer") else { return Ok(None) };
+    let text = runs_text(&shelf["description"]);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let footer = runs_text(&shelf["footer"]);
+    let by = footer.trim().trim_start_matches("Source:").trim().to_string();
+    Ok(Some((text, by)))
+}
 /// The "Artists" chip on YouTube Music's search page.
 const PARAMS_ARTISTS: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
 

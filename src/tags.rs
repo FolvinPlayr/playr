@@ -179,6 +179,13 @@ fn read_ffprobe(ffprobe: &Path, path: &Path) -> Result<FileInfo> {
     Ok(info)
 }
 
+/// The lyrics kept in a song's tags (ID3 USLT, Vorbis LYRICS, MP4 ©lyr), if any.
+pub fn read_lyrics(path: &Path) -> Option<String> {
+    let tagged = open_tagged(path, false).ok()?;
+    let found = tagged.tags().iter().find_map(|t| t.get_string(ItemKey::Lyrics).map(str::to_string));
+    found.filter(|s| !s.trim().is_empty())
+}
+
 /// Embedded cover art: (bytes, mime type).
 pub fn read_cover(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     let tagged = open_tagged(path, true).ok()?;

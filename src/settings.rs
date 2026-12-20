@@ -39,6 +39,8 @@ pub struct Settings {
     pub skin: String,
     /// Interface zoom factor.
     pub ui_zoom: f64,
+    /// How many radio slots the Mixes n' Radio page has.
+    pub radio_slots: usize,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             keybinds: Default::default(),
             skin: "default".into(),
             ui_zoom: 1.0,
+            radio_slots: 4,
         }
     }
 }

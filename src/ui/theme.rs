@@ -289,9 +289,18 @@ fn read_font(paths: &[&str]) -> Option<(Vec<u8>, String)> {
     paths.iter().find_map(|p| std::fs::read(p).ok().map(|b| (b, p.to_string())))
 }
 
+thread_local! {
+    /// Which fallback fonts are in: 0 none, 1 Japanese and Korean, 2 Chinese as well.
+    static FONT_LEVEL: Cell<u8> = const { Cell::new(0) };
+}
+
 /// System fonts: a clean UI font, plus fallbacks so Japanese/Chinese/Korean names show up.
-/// Fallback fonts are only loaded when the library actually contains such characters.
-pub fn install_fonts(ctx: &egui::Context, need_cjk: bool) {
+/// Fallback fonts are only loaded when the library actually contains such characters
+/// (`level` 1), and the Chinese one only when text turns up that the others can't draw
+/// (`ensure_glyphs`).
+pub fn install_fonts(ctx: &egui::Context, level: u8) {
+    FONT_LEVEL.with(|l| l.set(level));
+    let need_cjk = level >= 1;
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, data: Vec<u8>, index: u32, first: bool| {
         let mut fd = FontData::from_owned(data);
@@ -343,6 +352,24 @@ pub fn install_fonts(ctx: &egui::Context, need_cjk: bool) {
             add(&mut fonts, "korean", data, 0, false);
         }
     }
+    if level >= 2 {
+        // Simplified Chinese has characters the Japanese fonts lack.
+        #[cfg(windows)]
+        let chinese: &[&str] = &["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simsun.ttc"];
+        #[cfg(not(windows))]
+        let chinese: &[&str] = &[
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ];
+        if let Some((data, _)) = read_font(chinese) {
+            add(&mut fonts, "chinese", data, 0, false);
+            // Its glyphs sit lower than the Japanese font's; lifted so mixed lines stay level.
+            if let Some(fd) = fonts.font_data.get_mut("chinese") {
+                Arc::make_mut(fd).tweak.y_offset_factor = -0.19;
+            }
+        }
+    }
     // Monospace falls back to the proportional fonts for anything it lacks.
     let prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
@@ -352,6 +379,24 @@ pub fn install_fonts(ctx: &egui::Context, need_cjk: bool) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+/// Makes sure `text` can be drawn: Chinese lyrics on a library of Japanese names need the
+/// Chinese font too. Loads the next fallback fonts when characters are missing.
+pub fn ensure_glyphs(ctx: &egui::Context, text: &str) {
+    let level = FONT_LEVEL.with(|l| l.get());
+    if level >= 2 || !has_cjk(std::iter::once(text)) {
+        return;
+    }
+    let font = FontId::proportional(14.0);
+    let missing = ctx.fonts_mut(|f| text.chars().filter(|c| is_cjk(*c)).any(|c| !f.has_glyph(&font, c)));
+    if missing {
+        install_fonts(ctx, level + 1);
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xff00..=0xffef | 0xf900..=0xfaff)
 }
 
 /// Does any text use Chinese/Japanese/Korean characters?

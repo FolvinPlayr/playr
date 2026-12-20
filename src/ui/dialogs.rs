@@ -275,9 +275,9 @@ fn planned_changes(l: &api::TrackLookup, overwrite: bool, unconfirmed: bool) -> 
     out
 }
 
-/// The cover saving would add, and whether it's confirmed.
-fn planned_cover(l: &api::TrackLookup, add_covers: bool, unconfirmed: bool) -> Option<(&str, bool)> {
-    if add_covers && l.cover_writable && !l.info.has_cover {
+/// The cover saving would add (or swap in, with `overwrite`), and whether it's confirmed.
+fn planned_cover(l: &api::TrackLookup, add_covers: bool, overwrite: bool, unconfirmed: bool) -> Option<(&str, bool)> {
+    if add_covers && l.cover_writable && (overwrite || !l.info.has_cover) {
         l.found.cover.as_ref().filter(|c| unconfirmed || c.confirmed()).map(|c| (c.value.as_str(), c.confirmed()))
     } else {
         None
@@ -308,7 +308,8 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
     );
     ui.add_space(4.0);
     ui.checkbox(&mut f.overwrite, "Also replace details the songs already have");
-    ui.checkbox(&mut f.add_covers, "Add cover art to songs that have none");
+    let cover_label = if f.overwrite { "Add cover art, replacing the songs' own" } else { "Add cover art to songs that have none" };
+    ui.checkbox(&mut f.add_covers, cover_label);
     ui.add_space(4.0);
     let done = f.rows.iter().filter(|r| matches!(r.state, RowState::Found(_) | RowState::Failed(_))).count();
     if done < n {
@@ -321,7 +322,7 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
     egui::ScrollArea::vertical().max_height(400.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in &mut f.rows {
             let (changes, cover) = match &row.state {
-                RowState::Found(l) => (planned_changes(l, overwrite, true), planned_cover(l, add_covers, true)),
+                RowState::Found(l) => (planned_changes(l, overwrite, true), planned_cover(l, add_covers, overwrite, true)),
                 _ => (Vec::new(), None),
             };
             let confirmed_changes = changes.iter().any(|c| c.confirmed) || cover.is_some_and(|c| c.1);
@@ -354,6 +355,7 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
             ui.indent(("heard", row.id), |ui| {
                 ui.label(RichText::new(heard_text(&l.found)).size(11.5).color(theme::text_3()));
             });
+            let old_cover = l.info.has_cover.then_some(ImgKey::Thumb(row.id));
             let mut grid = |ui: &mut Ui, id: (&str, i64), confirmed: bool, dim: bool| {
                 egui::Grid::new(id).num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
                     let color = if confirmed { theme::text() } else if dim { theme::text_3() } else { theme::warn() };
@@ -365,8 +367,15 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                     }
                     if let Some((url, _)) = cover.filter(|c| c.1 == confirmed) {
                         ui.label(RichText::new("Cover").size(12.0).color(theme::text_3()));
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                        widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(url.to_string())), r, "cover", 3);
+                        ui.horizontal(|ui| {
+                            if let Some(old) = &old_cover {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                                widgets::image_or_placeholder(ui, &mut app.images, Some(old.clone()), r, "cover", 3);
+                                ui.label(RichText::new("→").size(12.0).color(color));
+                            }
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(url.to_string())), r, "cover", 3);
+                        });
                         ui.end_row();
                     }
                 });
@@ -408,7 +417,7 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                 };
                 *slot = Some(new.to_string());
             }
-            let cover_url = planned_cover(l, add_covers, r.use_unconfirmed).map(|c| c.0.to_string());
+            let cover_url = planned_cover(l, add_covers, overwrite, r.use_unconfirmed).map(|c| c.0.to_string());
             (!edit.is_empty() || cover_url.is_some()).then_some(TagItem { id: r.id, edit, cover_url })
         })
         .collect();

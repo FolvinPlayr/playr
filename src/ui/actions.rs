@@ -82,10 +82,13 @@ pub enum Action {
     RadioSlot(usize),
     RadioEdit(usize),
     RadioRemove(usize),
+    /// A radio slot's own picture: choose one, or go back to the station's.
+    RadioArt(usize),
+    RadioArtRemove(usize),
     PlayStation(crate::radio::Station),
     /// The radio button: the last radio on, or the radio off (back to the queue from before).
     RadioToggle,
-    /// "What's this song?" on the station playing.
+    /// "Identify Song" on the station playing.
     RadioIdentify,
     // Confirmed versions of the destructive actions above.
     ResetStatsNow(Vec<i64>),
@@ -896,6 +899,8 @@ pub fn apply(app: &mut App, action: Action) {
         Action::RadioSlot(slot) => super::mixes::slot_clicked(app, slot),
         Action::RadioEdit(slot) => super::mixes::edit_slot(app, slot),
         Action::RadioRemove(slot) => super::mixes::remove_slot(app, slot),
+        Action::RadioArt(slot) => super::mixes::choose_art(app, slot),
+        Action::RadioArtRemove(slot) => super::mixes::remove_art(app, slot),
         Action::PlayStation(st) => super::mixes::play_station(app, st),
         Action::RadioToggle => super::mixes::toggle_radio(app),
         Action::RadioIdentify => super::mixes::identify(app),

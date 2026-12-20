@@ -34,6 +34,9 @@ const BAND_PAGE_TEXT: (&str, &[(Col, f32)]) = ("band", &[(Col::Title, 0.44), (Co
 pub struct TrackList {
     /// Indices into the library's tracks, in display order.
     pub rows: Vec<usize>,
+    /// The whole list in display order, ignoring the filter: playing a song queues these, so
+    /// filtering to find a song doesn't shrink the queue to the matches.
+    pub all: Vec<usize>,
     pub selected: HashSet<i64>,
     anchor: Option<usize>,
     pub cursor: Option<usize>,
@@ -57,6 +60,21 @@ impl TrackList {
     pub fn ids(&self, app: &App) -> Vec<i64> {
         let tracks = app.lib.tracks();
         self.rows.iter().filter_map(|&i| tracks.get(i).map(|t| t.id)).collect()
+    }
+
+    /// What playing from this list queues: the whole list, not just the filter's matches.
+    pub fn queue_ids(&self, app: &App) -> Vec<i64> {
+        let tracks = app.lib.tracks();
+        let all = if self.all.is_empty() { &self.rows } else { &self.all };
+        all.iter().filter_map(|&i| tracks.get(i).map(|t| t.id)).collect()
+    }
+
+    /// Queues the whole list and starts at the song on `row`.
+    fn play_from(&self, app: &App, row: usize, ctx: &Context) -> Option<Action> {
+        let id = self.id_at(app, row)?;
+        let ids = self.queue_ids(app);
+        let start = ids.iter().position(|&x| x == id)?;
+        Some(Action::PlayFrom { ids, start, ctx: Some(ctx.clone()) })
     }
 
     pub fn selected_ids(&self, app: &App) -> Vec<i64> {
@@ -140,8 +158,8 @@ impl TrackList {
             self.scroll_to = Some(t);
         }
         if enter {
-            if let Some(c) = self.cursor {
-                app.actions.push(Action::PlayFrom { ids: self.ids(app), start: c, ctx: Some(ctx.clone()) });
+            if let Some(a) = self.cursor.and_then(|c| self.play_from(app, c, ctx)) {
+                app.actions.push(a);
             }
         }
     }
@@ -581,7 +599,9 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                 }
             }
             if resp.double_clicked() {
-                app.actions.push(Action::PlayFrom { ids: list.ids(app), start: row, ctx: Some(ctx.clone()) });
+                if let Some(a) = list.play_from(app, row, ctx) {
+                    app.actions.push(a);
+                }
             }
             if resp.secondary_clicked() && !selected {
                 list.select(app, row, false, false);
@@ -596,7 +616,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                 ui.set_min_width(220.0);
                 let ids = list.selected_ids(app);
                 let ids = if ids.is_empty() { vec![t.id] } else { ids };
-                let all = list.ids(app);
+                let all = list.queue_ids(app);
                 actions::track_menu(app, ui, &ids, Some((&all, ctx.clone())));
             });
         }

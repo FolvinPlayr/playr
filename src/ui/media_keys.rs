@@ -2,6 +2,7 @@
 //! media overlay with title and artwork, and MPRIS on Linux.
 
 use super::actions;
+use super::images::ImgKey;
 use super::App;
 use crate::player::{Item, Status};
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
@@ -41,6 +42,11 @@ impl MediaKeys {
     }
 }
 
+/// Shows the overlay again on the next update (the playing station's picture changed).
+pub fn refresh(app: &mut App) {
+    app.media_keys.shown = None;
+}
+
 /// Handles media key presses and keeps the OS overlay in sync with the player.
 pub fn update(app: &mut App) {
     while let Ok(e) = app.media_keys.rx.try_recv() {
@@ -63,13 +69,26 @@ pub fn update(app: &mut App) {
             _ => {}
         }
     }
-    let Some(controls) = app.media_keys.controls.as_mut() else { return };
+    if app.media_keys.controls.is_none() {
+        return;
+    }
     let p = &app.player;
     let key = (p.queue_version, p.index, p.status, p.on_air());
     if app.media_keys.shown.as_ref() == Some(&key) {
         return;
     }
     app.media_keys.shown = Some(key);
+    // A station's picture: the one chosen for its radio slot, or the station's own.
+    let station_cover = match p.current().map(|q| &q.item) {
+        Some(Item::Station(s)) => match super::mixes::station_picture(app, s) {
+            Some(ImgKey::File(path)) => Some(format!("file://{path}")),
+            Some(ImgKey::Web(url)) => Some(url),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(controls) = app.media_keys.controls.as_mut() else { return };
+    let p = &app.player;
     match p.current().map(|q| q.item.clone()) {
         None => {
             let _ = controls.set_playback(MediaPlayback::Stopped);
@@ -87,7 +106,7 @@ pub fn update(app: &mut App) {
                     )
                 }
                 Item::Online(o) => (o.album.clone(), o.thumbnail_large.clone().or(o.thumbnail.clone()), o.duration),
-                Item::Station(s) => (None, s.image.clone(), None),
+                Item::Station(_) => (None, station_cover, None),
             };
             // A station: the song on air (when it says), by the station.
             let (title, artist) = match &item {

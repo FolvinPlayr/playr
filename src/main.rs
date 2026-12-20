@@ -13,6 +13,7 @@ mod history;
 mod jobs;
 mod library;
 mod lookup;
+mod lyrics;
 mod mixes;
 mod model;
 mod myplaylists;

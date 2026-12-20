@@ -6,6 +6,7 @@ mod bands;
 mod dialogs;
 mod images;
 mod keys;
+mod lyrics;
 mod media_keys;
 pub mod mini;
 mod mixes;
@@ -64,6 +65,8 @@ pub enum Route {
 #[serde(default, rename_all = "camelCase")]
 pub struct UiPrefs {
     pub queue_open: bool,
+    /// The queue panel shows the playing song's lyrics instead of the queue.
+    pub queue_lyrics: bool,
     pub viz_open: bool,
     pub viz_mode: String,
     /// Sort per list kind ("all", "band", "playlist") → (key, descending).
@@ -99,6 +102,7 @@ impl Default for UiPrefs {
     fn default() -> Self {
         UiPrefs {
             queue_open: false,
+            queue_lyrics: false,
             viz_open: false,
             viz_mode: "bars".into(),
             sorts: HashMap::new(),
@@ -141,6 +145,7 @@ pub struct App {
     pub yt_view: ytlist::YtListView,
     pub my_view: mylist::MyListView,
     pub mixes: mixes::MixesView,
+    pub lyrics: lyrics::LyricsView,
     pub bands_view: bands::BandsView,
     pub stats_view: stats_view::StatsView,
     pub settings_view: settings_view::SettingsView,
@@ -202,7 +207,7 @@ impl App {
                 .flat_map(|t| [t.title.as_str(), t.band.as_str()])
                 .chain(snap.playlists.iter().map(|p| p.name.as_str())),
         );
-        theme::install_fonts(&ctx, need_cjk);
+        theme::install_fonts(&ctx, need_cjk as u8);
         let settings = core.settings.read().clone();
         theme::apply(&ctx, &settings.accent, &settings.skin);
         ctx.set_zoom_factor(settings.ui_zoom.clamp(0.6, 2.5) as f32);
@@ -228,6 +233,7 @@ impl App {
             }
         };
         let (tasks_tx, tasks_rx) = mpsc::channel();
+        let mixes = mixes::MixesView::new(&core);
         let mut app = App {
             images: Images::new(core.clone(), ctx.clone()),
             jobs: core.jobs.list(),
@@ -245,7 +251,8 @@ impl App {
             songs: songs::SongsView::default(),
             yt_view: ytlist::YtListView::default(),
             my_view: mylist::MyListView::default(),
-            mixes: mixes::MixesView::default(),
+            mixes,
+            lyrics: lyrics::LyricsView::default(),
             bands_view: bands::BandsView::default(),
             stats_view: stats_view::StatsView::default(),
             settings_view: settings_view::SettingsView::default(),

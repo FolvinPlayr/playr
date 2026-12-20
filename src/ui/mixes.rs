@@ -1,9 +1,10 @@
-//! The Mixes n' Radio page: four genre mixes, four band mixes and four radio slots. Mixes stay
-//! as they are until "New mixes" is pressed (radio slots aren't touched by it); a radio slot
-//! asks for a link the first time and keeps it until it's changed.
+//! The Mixes n' Radio page: four genre mixes, four band mixes and the radio slots (four unless
+//! Settings asks for another number). Mixes stay as they are until "New mixes" is pressed (radio
+//! slots aren't touched by it); a radio slot asks for a link the first time and keeps it until
+//! it's changed, and can have a picture of the user's own.
 //!
-//! Also here: the radio button (turns the last radio on and off) and "What's this song?",
-//! which recognises the song on air.
+//! Also here: the radio button (turns the last radio on and off) and "Identify Song", which
+//! recognises the song on air.
 
 use super::actions::{self, plural, Action};
 use super::dialogs::{Dialog, PromptKind};
@@ -30,10 +31,17 @@ pub struct MixesView {
     probing: HashSet<usize>,
     /// A YouTube radio getting its first songs (slot or the radio button).
     starting: bool,
-    /// "What's this song?": waiting for enough sound, asking Shazam, and the answer.
+    /// "Identify Song": waiting for enough sound, asking Shazam, and the answer.
     listening: bool,
     asking: bool,
     heard: Option<Identified>,
+}
+
+impl MixesView {
+    /// The radio slots are read at once: the queue and player bar show their pictures.
+    pub fn new(core: &crate::app_state::Core) -> MixesView {
+        MixesView { stations: radio::load(core), ..Default::default() }
+    }
 }
 
 /// Loads the mixes and radio slots the first time the page opens; makes the first mixes.
@@ -42,7 +50,6 @@ pub fn opened(app: &mut App) {
         return;
     }
     app.mixes.loaded = true;
-    app.mixes.stations = radio::load(&app.core);
     app.spawn_core(|core| mixes::load(core), |app, data| {
         let empty = data.as_ref().is_none_or(|m| m.genres.is_empty() && m.bands.is_empty());
         app.mixes.data = data;
@@ -191,7 +198,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let loading = app.mixes.making || data.is_none();
             heading(ui, Row::Genres, "GENRES", "The less of a genre you have, the more of its mix is new to you");
             match &data {
-                Some(d) if !d.genres.is_empty() => cards(ui, |ui, i, w| match d.genres.get(i) {
+                Some(d) if !d.genres.is_empty() => cards(ui, 4, |ui, i, w| match d.genres.get(i) {
                     Some(m) => mix_card(app, ui, m, w, Row::Genres),
                     None => blank_card(ui, w, "Give more of your songs a genre to get more of these"),
                 }),
@@ -202,7 +209,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.add_space(16.0);
             heading(ui, Row::Bands, "BANDS", "Their songs you don't have yet, and bands their fans also like");
             match &data {
-                Some(d) if !d.bands.is_empty() => cards(ui, |ui, i, w| {
+                Some(d) if !d.bands.is_empty() => cards(ui, 4, |ui, i, w| {
                     if let Some(m) = d.bands.get(i) {
                         mix_card(app, ui, m, w, Row::Bands);
                     }
@@ -212,7 +219,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(16.0);
             heading(ui, Row::Radio, "RADIO", "Any station's stream, a YouTube live stream or a YouTube radio");
-            cards(ui, |ui, i, w| radio_card(app, ui, i, w));
+            cards(ui, slot_count(app), |ui, i, w| radio_card(app, ui, i, w));
             ui.add_space(16.0);
         });
     });
@@ -239,15 +246,20 @@ fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(theme::text_3()));
 }
 
-/// Four cards side by side.
-fn cards(ui: &mut Ui, mut card: impl FnMut(&mut Ui, usize, f32)) {
+/// `n` cards, four side by side in each row.
+fn cards(ui: &mut Ui, n: usize, mut card: impl FnMut(&mut Ui, usize, f32)) {
     let w = ((ui.available_width() - 8.0 - 3.0 * GAP) / 4.0).clamp(110.0, 220.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        for i in 0..4 {
-            card(ui, i, w);
+    for row in 0..n.div_ceil(4) {
+        if row > 0 {
+            ui.add_space(GAP);
         }
-    });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for i in row * 4..n.min(row * 4 + 4) {
+                card(ui, i, w);
+            }
+        });
+    }
 }
 
 /// Room for a card: the picture and two lines under it. Returns (picture, its response,
@@ -536,9 +548,19 @@ pub(super) fn station_art(ui: &Ui, art: Rect, seed: &str) {
     broadcast(ui.painter(), art.center(), art.height() / 34.0, Color32::from_white_alpha(140));
 }
 
+/// A station's picture: the one chosen for its radio slot, else the station's own. (The queue
+/// and the player keep copies of a station, so its slot is found by the link.)
+pub(super) fn station_picture(app: &App, st: &Station) -> Option<ImgKey> {
+    let st = app.mixes.stations.iter().flatten().find(|s| s.link == st.link).unwrap_or(st);
+    match &st.art {
+        Some(name) => Some(ImgKey::File(radio::art_path(&app.core, name))),
+        None => st.image.clone().map(ImgKey::Web),
+    }
+}
+
 /// A picture filling a wide card, cropped to its shape (not squeezed).
-fn wide_picture(app: &mut App, ui: &Ui, rect: Rect, url: &str, seed: &str) {
-    let Some(tex) = app.images.get(&ImgKey::Web(url.to_string())) else {
+fn wide_picture(app: &mut App, ui: &Ui, rect: Rect, key: ImgKey, seed: &str) {
+    let Some(tex) = app.images.get(&key) else {
         return station_art(ui, rect, seed);
     };
     let [w, h] = tex.size();
@@ -578,8 +600,8 @@ fn radio_card(app: &mut App, ui: &mut Ui, slot: usize, w: f32) {
     let (art, resp, over) = card_space(ui, w, h, ("radio", slot));
     let live = is_current(app, &st);
     let playing = live && matches!(app.player.status, Status::Playing | Status::Loading);
-    match &st.image {
-        Some(url) => wide_picture(app, ui, art, url, &st.name),
+    match station_picture(app, &st) {
+        Some(key) => wide_picture(app, ui, art, key, &st.name),
         None => station_art(ui, art, &st.name),
     }
     if playing && !app.player.buffering() {
@@ -637,6 +659,16 @@ fn radio_card(app: &mut App, ui: &mut Ui, slot: usize, w: f32) {
             ui.close();
         }
         ui.separator();
+        let label = if st.art.is_some() { "🖼  Change custom artwork…" } else { "🖼  Add custom artwork…" };
+        if ui.button(label).on_hover_text("Show a picture of your own on this radio").clicked() {
+            app.actions.push(Action::RadioArt(slot));
+            ui.close();
+        }
+        if st.art.is_some() && ui.button("↺  Remove custom artwork").on_hover_text("Back to the station's own picture").clicked() {
+            app.actions.push(Action::RadioArtRemove(slot));
+            ui.close();
+        }
+        ui.separator();
         if ui.button(RichText::new("✕  Remove").color(theme::bad())).clicked() {
             app.actions.push(Action::RadioRemove(slot));
             ui.close();
@@ -691,11 +723,13 @@ pub fn set_slot(app: &mut App, slot: usize, link: String) {
         move |app, r| {
             app.mixes.probing.remove(&slot);
             match r {
-                Ok(st) => {
+                Ok(mut st) => {
                     app.toasts.success(format!("Added “{}” ({})", st.name, st.kind_label()));
-                    if app.mixes.stations.len() < radio::SLOTS {
-                        app.mixes.stations.resize(radio::SLOTS, None);
+                    if app.mixes.stations.len() <= slot {
+                        app.mixes.stations.resize(slot + 1, None);
                     }
+                    // A new link for the slot keeps the picture chosen for it.
+                    st.art = app.mixes.stations[slot].as_ref().and_then(|old| old.art.clone());
                     app.mixes.stations[slot] = Some(st);
                     save_slots(app);
                 }
@@ -706,10 +740,59 @@ pub fn set_slot(app: &mut App, slot: usize, link: String) {
 }
 
 pub fn remove_slot(app: &mut App, slot: usize) {
-    if let Some(s) = app.mixes.stations.get_mut(slot) {
-        *s = None;
+    if let Some(art) = app.mixes.stations.get_mut(slot).and_then(Option::take).and_then(|st| st.art) {
+        app.spawn_core(move |core| radio::remove_art(core, &art), |_, _| {});
     }
     save_slots(app);
+}
+
+/// How many radio slots the page shows (Settings).
+pub(super) fn slot_count(app: &App) -> usize {
+    app.settings.radio_slots.clamp(1, radio::MAX_SLOTS)
+}
+
+/// Radios kept in slots past the number Settings shows.
+pub(super) fn hidden_radios(app: &App) -> usize {
+    app.mixes.stations.iter().skip(slot_count(app)).flatten().count()
+}
+
+/// "Add custom artwork…": asks for a picture and keeps a copy of it for the slot.
+pub fn choose_art(app: &mut App, slot: usize) {
+    let Some(link) = app.mixes.stations.get(slot).cloned().flatten().map(|s| s.link) else { return };
+    app.spawn_core(
+        |core| {
+            let picked = crate::api::pick_file(Some("Choose artwork for the radio".into()), true)?;
+            Some(radio::save_art(core, &picked).map_err(|e| format!("{e:#}")))
+        },
+        move |app, r| match r {
+            None => {}
+            Some(Err(e)) => app.toasts.error(format!("Couldn't use that picture: {e}")),
+            Some(Ok(name)) => match app.mixes.stations.get_mut(slot).and_then(Option::as_mut).filter(|st| st.link == link) {
+                Some(st) => {
+                    let old = st.art.replace(name);
+                    art_changed(app, old);
+                }
+                // The slot was changed meanwhile.
+                None => app.spawn_core(move |core| radio::remove_art(core, &name), |_, _| {}),
+            },
+        },
+    );
+}
+
+pub fn remove_art(app: &mut App, slot: usize) {
+    let old = app.mixes.stations.get_mut(slot).and_then(Option::as_mut).and_then(|st| st.art.take());
+    if old.is_some() {
+        art_changed(app, old);
+    }
+}
+
+/// Saves the slots after a picture changed, and drops the old picture's file.
+fn art_changed(app: &mut App, old: Option<String>) {
+    save_slots(app);
+    if let Some(old) = old {
+        app.spawn_core(move |core| radio::remove_art(core, &old), |_, _| {});
+    }
+    super::media_keys::refresh(app);
 }
 
 fn save_slots(app: &mut App) {
@@ -785,16 +868,18 @@ pub fn radio_button(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// "What's this song?" for the player bar and the mini player (only while a station plays).
-pub fn identify_button(app: &mut App, ui: &mut Ui) {
-    if app.player.station().is_none() {
-        return;
-    }
+pub const IDENTIFY: (&str, &str) = ("🎵", "Identify Song");
+
+/// "Identify Song", after the playing station's name in the player bar and the mini player.
+pub fn identify_chip(app: &mut App, ui: &mut Ui) {
     if app.mixes.listening || app.mixes.asking {
-        widgets::spinner(ui, 14.0);
+        widgets::spinner(ui, 11.0);
+        let text = if app.mixes.listening { "Listening…" } else { "Asking Shazam…" };
+        ui.label(RichText::new(text).size(11.0).color(theme::text_3()));
         return;
     }
-    if widgets::icon_button(ui, "🎵", "What's this song? (listens for a few seconds, then asks Shazam)", 14.0, None).clicked() {
+    let accent = theme::accent(&app.settings.accent);
+    if widgets::chip(ui, IDENTIFY, "Listens for a few seconds, then asks Shazam what's playing", Some(accent)).clicked() {
         app.actions.push(Action::RadioIdentify);
     }
 }
@@ -839,7 +924,7 @@ pub fn tick(app: &mut App) {
     );
 }
 
-/// What "What's this song?" found: download it, add it to a playlist, copy its link.
+/// What "Identify Song" found: download it, add it to a playlist, copy its link.
 pub fn heard_window(app: &mut App, ctx: &egui::Context) {
     let Some(h) = app.mixes.heard.clone() else { return };
     let accent = theme::accent(&app.settings.accent);

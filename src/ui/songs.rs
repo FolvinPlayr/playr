@@ -114,19 +114,21 @@ fn refresh(app: &mut App, route: &Route) {
     if app.songs.applied.as_ref() == Some(&key) {
         return;
     }
-    let mut rows = source(app, route);
-    let q = norm(app.songs.filter.trim());
-    if !q.is_empty() {
-        rows.retain(|&i| app.lib.search.get(i).is_some_and(|s| s.contains(&q)));
-    }
+    let mut all = source(app, route);
     let tracks = app.lib.tracks();
     // Songs without an album stay at the bottom whichever way albums are sorted.
     let blank = |t: &TrackOut| sort.0 == "album" && album(t).is_none();
-    rows.sort_by(|&a, &b| {
+    all.sort_by(|&a, &b| {
         let (a, b) = (&tracks[a], &tracks[b]);
         let o = cmp(&sort.0, a, b);
         blank(a).cmp(&blank(b)).then(if sort.1 { o.reverse() } else { o })
     });
+    let q = norm(app.songs.filter.trim());
+    let rows: Vec<usize> = if q.is_empty() {
+        all.clone()
+    } else {
+        all.iter().copied().filter(|&i| app.lib.search.get(i).is_some_and(|s| s.contains(&q))).collect()
+    };
     // Keep the selection on songs that are still listed.
     let present: std::collections::HashSet<i64> = rows.iter().map(|&i| tracks[i].id).collect();
     app.songs.list.selected.retain(|id| present.contains(id));
@@ -134,6 +136,7 @@ fn refresh(app: &mut App, route: &Route) {
         app.songs.list.cursor = None;
     }
     app.songs.list.rows = rows;
+    app.songs.list.all = all;
     app.songs.applied = Some(key);
 }
 
@@ -289,7 +292,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 app.actions.push(Action::ShuffleIds { ids, ctx: Some(ctx) });
             }
             if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
-                let ids = app.songs.list.ids(app);
+                let ids = app.songs.list.queue_ids(app);
                 let ctx = context_for(app, route);
                 app.actions.push(Action::PlayIds { ids, ctx: Some(ctx) });
             }

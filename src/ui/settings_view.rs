@@ -29,6 +29,8 @@ pub struct SettingsView {
     account_error: Option<String>,
     client_id: String,
     client_secret: String,
+    /// The number of radio slots while it's being typed.
+    radio_slots: Option<String>,
 }
 
 pub fn opened(app: &mut App) {
@@ -304,6 +306,24 @@ fn youtube_sign_in(app: &mut App, ui: &mut Ui, current: Option<&str>) {
     }
 }
 
+/// The number of radio slots, typed in: used on Enter or when the box is left (Esc keeps the
+/// old number).
+fn radio_slots(app: &mut App, ui: &mut Ui) {
+    let current = super::mixes::slot_count(app);
+    let mut text = app.settings_view.radio_slots.take().unwrap_or_else(|| current.to_string());
+    let resp = ui.add(egui::TextEdit::singleline(&mut text).id_salt("radio-slots").desired_width(44.0).char_limit(3));
+    text.retain(|c| c.is_ascii_digit());
+    if resp.lost_focus() {
+        let n = text.parse::<usize>().ok().map(|n| n.clamp(1, crate::radio::MAX_SLOTS));
+        if let Some(n) = n.filter(|n| *n != current && !ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            app.settings.radio_slots = n;
+            app.update_settings(json!({ "radioSlots": n }));
+        }
+    } else if resp.has_focus() {
+        app.settings_view.radio_slots = Some(text);
+    }
+}
+
 fn toggle(app: &mut App, ui: &mut Ui, key: &str, value: bool) {
     let mut v = value;
     let changed = match skin::get() {
@@ -419,6 +439,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         .size(12.0)
                         .color(theme::text_3()),
                 );
+            });
+
+            section(ui, "Mixes n' Radio", "", |ui| {
+                let hint = format!("How many radio stations the Mixes n' Radio page has room for — type a number from 1 to {}.", crate::radio::MAX_SLOTS);
+                row(ui, "Radio slots", &hint, |ui| radio_slots(app, ui));
+                let hidden = super::mixes::hidden_radios(app);
+                if hidden > 0 {
+                    let (are, them) = if hidden == 1 { ("is", "it") } else { ("are", "them") };
+                    let text = format!("{} past this number {are} kept — raise the number to see {them} again.", actions::plural(hidden, "radio"));
+                    ui.label(RichText::new(text).size(12.0).color(theme::text_3()));
+                }
             });
 
             section(ui, "Appearance", "", |ui| {

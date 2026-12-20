@@ -200,6 +200,49 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     resp
 }
 
+/// Room left and right of a chip's contents, and between its symbol and words.
+const CHIP_PAD: f32 = 5.0;
+const CHIP_GAP: f32 = 3.0;
+
+/// A small, tight button that sits in a line of text ("⬇ Save" after a song's band):
+/// (symbol, words). With `accent`, tinted in it so it stands out.
+pub fn chip(ui: &mut Ui, chip: (&str, &str), tip: &str, accent: Option<theme::Accent>) -> Response {
+    let color = accent.map_or(theme::text_2(), |a| a.text);
+    let mut button = egui::Button::new((egui::RichText::new(chip.0).size(10.0).color(color), egui::RichText::new(chip.1).size(11.0).color(color)))
+        .gap(CHIP_GAP)
+        .small();
+    if let Some(a) = accent {
+        button = button.fill(a.main.gamma_multiply(0.28));
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = CHIP_PAD;
+        ui.add(button)
+    })
+    .inner
+    .on_hover_text(tip)
+}
+
+/// How wide `chip` makes this button.
+pub fn chip_width(ui: &Ui, chip: (&str, &str)) -> f32 {
+    text_width(ui, chip.0, 10.0) + CHIP_GAP + text_width(ui, chip.1, 11.0) + 2.0 * CHIP_PAD
+}
+
+/// How wide `pill` makes a label with this text.
+pub fn pill_width(ui: &Ui, text: &str) -> f32 {
+    text_width(ui, text, 10.0) + 10.0
+}
+
+fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE).size().x
+}
+
+/// A short upright line between two groups of buttons.
+pub fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 20.0), Sense::hover());
+    let x = rect.center().x.round() + 0.5;
+    ui.painter().line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], (1.0, theme::surface_3()));
+}
+
 /// A spinner that only animates while visible (it requests its own repaints).
 pub fn spinner(ui: &mut Ui, size: f32) {
     ui.add(egui::Spinner::new().size(size));
