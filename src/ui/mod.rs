@@ -79,6 +79,8 @@ pub struct UiPrefs {
     pub queue_width: f32,
     /// Song list columns the user collapsed ("album", "plays", ...).
     pub hidden_cols: HashSet<String>,
+    /// Song lists show each song's cover in place of its row number.
+    pub song_covers: bool,
     /// How the text columns share a list's width, after the user dragged the lines between
     /// them: list layout ("songs", "band") → column ("title", ...) → share.
     pub col_weights: HashMap<String, HashMap<String, f32>>,
@@ -113,6 +115,7 @@ impl Default for UiPrefs {
             sidebar_width: 220.0,
             queue_width: 320.0,
             hidden_cols: HashSet::new(),
+            song_covers: false,
             col_weights: HashMap::new(),
             col_widths: HashMap::new(),
             folded: HashSet::new(),

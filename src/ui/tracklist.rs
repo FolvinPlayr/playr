@@ -1,17 +1,22 @@
 //! A fast song table: only visible rows are laid out; multi-select with the mouse (click,
 //! Ctrl/Shift-click, press-and-drag up/down) and the keyboard; right-click menu; click stars
 //! to rate. Dragging a song sideways picks it (or the selection) up to drop into the queue or
-//! onto a playlist in the sidebar.
+//! onto a playlist in the sidebar. With covers on, each song's cover stands in for its row
+//! number (click it to play); the other song lists use the same covers from here.
 
 use super::actions::{self, Action};
+use super::images::{ImgKey, Images};
 use super::theme;
-use super::widgets::{clipped_text, clipped_text_right, fmt_time};
+use super::widgets::{self, clipped_text, clipped_text_right, fmt_time};
 use super::App;
-use crate::player::Context;
+use crate::player::{Context, OnlineItem, Status};
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Ui, Vec2};
 use std::collections::HashSet;
 
 pub const ROW_H: f32 = 26.0;
+/// Row height while covers stand in for the row numbers.
+const COVER_ROW_H: f32 = 34.0;
+const COVER: f32 = 28.0;
 const NUM_W: f32 = 46.0;
 const RATING_W: f32 = 92.0;
 const PLAYS_W: f32 = 72.0;
@@ -43,6 +48,7 @@ pub struct TrackList {
     pub scroll_to: Option<usize>,
     drag_from: Option<usize>,
     drag_base: HashSet<i64>,
+    place: KeepPlace,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -239,6 +245,134 @@ pub fn time_width(ui: &Ui, prefs: &super::UiPrefs) -> f32 {
     col_width(ui, prefs, Col::Time, TIME_W)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Covers in place of row numbers (every song list: songs, YouTube playlists, custom mixes)
+
+/// Width of the row number's column; the YouTube and hand-made playlists' lists use it too
+/// while covers are on, so the covers line up on every page.
+pub const COVER_COL_W: f32 = NUM_W;
+
+/// Height of a song row: taller while covers stand in for the row numbers.
+pub fn row_height(prefs: &super::UiPrefs) -> f32 {
+    if prefs.song_covers {
+        COVER_ROW_H
+    } else {
+        ROW_H
+    }
+}
+
+/// The covers switch, in the header of the row number column `cell` (where "#" would be), the
+/// same on every song list: it's one setting for all of them.
+pub fn covers_toggle(app: &mut App, ui: &Ui, cell: Rect) {
+    let on = app.prefs.song_covers;
+    let rect = Rect::from_center_size(Pos2::new(cell.right() - 4.0 - COVER / 2.0, cell.center().y), Vec2::new(COVER, cell.height() - 4.0));
+    let resp = ui
+        .interact(rect, ui.scope_id().with("covers-toggle"), Sense::click())
+        .on_hover_text(if on { "Covers: ON" } else { "Covers: OFF" })
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() && !super::skin::button(ui.painter(), rect, false) {
+        ui.painter().rect_filled(rect, 4, theme::hover());
+    }
+    let color = if on {
+        theme::accent(&app.settings.accent).text
+    } else if resp.hovered() {
+        theme::text_2()
+    } else {
+        theme::text_3()
+    };
+    let galley = ui.painter().layout_no_wrap("🖼".into(), FontId::proportional(13.0), color);
+    widgets::paint_ink_centered(ui, galley, rect.center(), color);
+    if resp.clicked() {
+        app.prefs.song_covers = !on;
+        app.save_prefs();
+        // The list was drawn the old way this frame.
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The cover of one of your files, if it has one.
+pub fn file_cover(lib: &crate::model::Library, id: i64) -> Option<ImgKey> {
+    lib.track(id).filter(|t| t.has_cover).map(|t| ImgKey::Thumb(t.id))
+}
+
+/// An online song's picture: the cover of your file of it (`local`), else its thumbnail.
+pub fn online_cover(lib: &crate::model::Library, o: &OnlineItem, local: Option<i64>) -> Option<ImgKey> {
+    local.and_then(|id| file_cover(lib, id)).or_else(|| o.thumbnail.clone().or_else(|| o.thumbnail_large.clone()).map(ImgKey::Web))
+}
+
+/// Draws a song's cover at the right of the row number's cell and returns where it is. On the
+/// row under the pointer it shows what clicking it does (▶ play, or ❚❚ pause the playing song);
+/// otherwise the playing song's cover shows whether it plays. `playing`: Some(paused) for the
+/// song that's playing.
+pub fn row_cover(ui: &Ui, images: &mut Images, cell: Rect, key: Option<ImgKey>, seed: &str, hovered: bool, playing: Option<bool>, accent: Color32) -> Rect {
+    let rect = Rect::from_center_size(Pos2::new(cell.right() - 4.0 - COVER / 2.0, cell.center().y), Vec2::splat(COVER));
+    widgets::image_or_placeholder(ui, images, key, rect, seed, 4);
+    let icon = if hovered {
+        let on_cover = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| rect.contains(p));
+        let icon = if playing == Some(false) { "❚❚" } else { "▶" };
+        Some((icon, if on_cover { Color32::WHITE } else { Color32::from_white_alpha(190) }))
+    } else {
+        playing.map(|paused| (if paused { "❚❚" } else { "▶" }, accent))
+    };
+    if let Some((icon, color)) = icon {
+        ui.painter().rect_filled(rect, 4, Color32::from_black_alpha(130));
+        let size = if icon == "▶" { 12.0 } else { 10.0 };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(size), color);
+    }
+    rect
+}
+
+/// What clicking a row's cover does, for its tooltip.
+pub fn cover_tip(playing: Option<bool>) -> &'static str {
+    match playing {
+        None => "Play",
+        Some(true) => "Resume",
+        Some(false) => "Pause",
+    }
+}
+
+/// Whether the player counts as paused for the covers' ▶ / ❚❚.
+pub fn paused(app: &App) -> bool {
+    !matches!(app.player.status, Status::Playing | Status::Loading)
+}
+
+/// Keeps the same songs in view when the row height changes (covers switched on or off).
+#[derive(Default)]
+pub struct KeepPlace {
+    row_h: f32,
+    /// How far the list was scrolled, as of the last frame.
+    offset: f32,
+}
+
+impl KeepPlace {
+    fn changed(&self, row_h: f32) -> bool {
+        self.row_h > 0.0 && self.row_h != row_h
+    }
+
+    /// The list's ScrollArea: it doesn't glide in the frame the rows change height.
+    pub fn area(&self, scroll: egui::ScrollArea, row_h: f32) -> egui::ScrollArea {
+        scroll.animated(!self.changed(row_h))
+    }
+
+    /// Call first thing inside the ScrollArea. When the rows changed height, scrolls so the song
+    /// at the top stays there, and has the frame drawn again with the right rows. (The scrolling
+    /// is done from inside because the area applies it once it knows the list's new height: an
+    /// offset set up front, past the end of the shorter list, springs back.)
+    pub fn keep(&mut self, ui: &Ui, row_h: f32) {
+        if self.changed(row_h) {
+            let target = self.offset / self.row_h * row_h;
+            ui.scroll_with_delta(Vec2::new(0.0, self.offset - target));
+            ui.ctx().request_discard("rows changed height");
+        }
+        self.row_h = row_h;
+    }
+
+    /// Call after the ScrollArea.
+    pub fn update<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        self.offset = out.state.clamped_offset().y;
+    }
+}
+
 /// Column layout: (column, width, hidden). Hidden columns shrink to a "+" slot and the text
 /// columns (title, band, album) share the space that frees up.
 fn columns(ui: &Ui, width: f32, show_band: bool, prefs: &super::UiPrefs) -> Vec<(Col, f32, bool)> {
@@ -371,6 +505,8 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
     let mut clicked_sort = None;
     let width = ui.available_width();
     let cols = columns(ui, width, show_band, &app.prefs);
+    let covers = app.prefs.song_covers;
+    let row_h = row_height(&app.prefs);
 
     // Header: click a name to sort, "−" to hide the column, "+" to bring it back, drag the
     // lines between the columns to resize them.
@@ -394,6 +530,11 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             if resp.on_hover_text(format!("Show {name}")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 toggle = Some(col);
             }
+            continue;
+        }
+        if col == Col::Num {
+            // The covers switch stands in for the "#".
+            covers_toggle(app, ui, cell);
             continue;
         }
         if let Some(&(_, default)) = text_defaults.iter().find(|(c, _)| *c == col) {
@@ -441,17 +582,16 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
     }
 
     let n = list.rows.len();
-    let visible_rows = (ui.available_height() / ROW_H) as usize;
+    let visible_rows = (ui.available_height() / row_h) as usize;
     list.keys(app, ui, visible_rows, ctx);
 
-    let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("tracklist");
+    let offset = list.place.offset;
+    let mut scroll = list.place.area(egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("tracklist"), row_h);
     if let Some(t) = list.scroll_to.take() {
         // Keep the target row in view (centre it if it's far away).
-        let state = egui::scroll_area::State::load(ui.ctx(), ui.scope_id().with("tracklist"));
-        let offset = state.map(|s| s.unclamped_offset().y).unwrap_or(0.0);
         let view_h = ui.available_height();
-        let top = t as f32 * ROW_H;
-        if top < offset || top + ROW_H > offset + view_h {
+        let top = t as f32 * row_h;
+        if top < offset || top + row_h > offset + view_h {
             scroll = scroll.vertical_scroll_offset((top - view_h / 2.0).max(0.0));
         }
     }
@@ -462,15 +602,16 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
     let lib = app.lib.clone();
     let tracks = lib.tracks();
 
-    // Rows touch (no gap), so a row is exactly ROW_H tall — drag-select maths relies on it.
+    // Rows touch (no gap), so a row is exactly row_h tall — drag-select maths relies on it.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
+    let out = scroll.show_rows(ui, row_h, n, |ui, range| {
+        list.place.keep(ui, row_h);
         let first_top = ui.cursor().top();
         let start = range.start;
         // Press-and-drag selection: extend from where the drag started to the row under the pointer.
         if let (Some(from), Some(p)) = (list.drag_from, pointer) {
             if primary_down {
-                let row = start as isize + ((p.y - first_top) / ROW_H).floor() as isize;
+                let row = start as isize + ((p.y - first_top) / row_h).floor() as isize;
                 let row = row.clamp(0, n as isize - 1) as usize;
                 list.selected = list.drag_base.clone();
                 for r in from.min(row)..=from.max(row) {
@@ -496,7 +637,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
         }
         for row in range {
             let Some(t) = list.rows.get(row).and_then(|&i| tracks.get(i)) else { continue };
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click_and_drag());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
             let selected = list.selected.contains(&t.id);
             let playing = playing_id == Some(t.id);
             let painter = ui.painter();
@@ -515,17 +656,23 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             let small = FontId::proportional(12.5);
             let mut x = rect.left() + 6.0;
             let mut rating_rect = Rect::NOTHING;
+            let mut cover_rect = Rect::NOTHING;
+            let now = playing.then(|| paused(app));
             for &(col, w, hidden) in &cols {
-                let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w - 8.0, ROW_H));
+                let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w - 8.0, row_h));
                 x += w;
                 if hidden {
                     continue;
                 }
                 let r = col.text_rect(r);
                 match col {
+                    Col::Num if covers => {
+                        let key = t.has_cover.then_some(ImgKey::Thumb(t.id));
+                        cover_rect = row_cover(ui, &mut app.images, r, key, &t.band, resp.hovered(), now, accent.text);
+                    }
                     Col::Num => {
                         if playing {
-                            let icon = if app.player.status == crate::player::Status::Playing { "▶" } else { "❚❚" };
+                            let icon = if app.player.status == Status::Playing { "▶" } else { "❚❚" };
                             ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, icon, FontId::proportional(11.0), accent.text);
                         } else {
                             clipped_text_right(ui, r, &(row + 1).to_string(), small.clone(), theme::text_3());
@@ -586,7 +733,18 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                     list.drag_base = if mods.ctrl { list.selected.clone() } else { HashSet::new() };
                 }
             }
-            if resp.clicked() {
+            let on_cover = resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
+            if resp.clicked() && on_cover {
+                // The cover plays the song, or pauses / resumes it while it's the one playing. The
+                // second click of a double-click is left alone, or it would pause the song again.
+                if !resp.double_clicked() {
+                    if playing {
+                        app.player.toggle();
+                    } else if let Some(a) = list.play_from(app, row, ctx) {
+                        app.actions.push(a);
+                    }
+                }
+            } else if resp.clicked() {
                 let star = resp
                     .interact_pointer_pos()
                     .filter(|p| rating_rect.contains(*p) && p.x < rating_rect.left() + STAR * 5.0)
@@ -598,7 +756,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
                     list.select(app, row, mods.ctrl, mods.shift);
                 }
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && !on_cover {
                 if let Some(a) = list.play_from(app, row, ctx) {
                     app.actions.push(a);
                 }
@@ -606,9 +764,11 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             if resp.secondary_clicked() && !selected {
                 list.select(app, row, false, false);
             }
-            let tip_needed = resp.hovered() && rating_rect.contains(pointer.unwrap_or(Pos2::ZERO));
-            let resp = if tip_needed {
+            let hover_at = pointer.filter(|_| resp.hovered()).unwrap_or(Pos2::ZERO);
+            let resp = if rating_rect.contains(hover_at) {
                 resp.on_hover_text(format!("Rating {:.1} — click to set", t.stats.rating))
+            } else if cover_rect.contains(hover_at) {
+                resp.on_hover_text(cover_tip(now)).on_hover_cursor(egui::CursorIcon::PointingHand)
             } else {
                 resp
             };
@@ -621,6 +781,7 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             });
         }
     });
+    list.place.update(&out);
     if let Some(x) = dragged_line {
         ui.painter().vline(x, head.bottom()..=out.inner_rect.bottom(), (1.0, accent.main.gamma_multiply(0.6)));
     }

@@ -14,8 +14,6 @@ use crate::player::{Context, Ctx, Item, OnlineItem};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use std::collections::HashSet;
 
-const ROW_H: f32 = 26.0;
-
 #[derive(Default)]
 pub struct MyListView {
     id: Option<i64>,
@@ -23,6 +21,7 @@ pub struct MyListView {
     /// Selected songs (`key`).
     selected: HashSet<String>,
     anchor: Option<usize>,
+    place: tracklist::KeepPlace,
 }
 
 impl MyListView {
@@ -233,8 +232,11 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     let width = ui.available_width();
     // Columns: number, title, artist, album, status (☁ / ⬇ / ✔ / ⚠), time. Title, artist and
     // album share the rest the way the user set them in the song list (artist = its band
-    // column), and time is as wide as the song list's.
-    let num_w = 40.0;
+    // column), and time is as wide as the song list's. With covers on, they stand in for the
+    // numbers.
+    let covers = app.prefs.song_covers;
+    let row_h = tracklist::row_height(&app.prefs);
+    let num_w = if covers { tracklist::COVER_COL_W } else { 40.0 };
     let status_w = 28.0;
     let time_w = tracklist::time_width(ui, &app.prefs);
     let flex = (width - num_w - status_w - time_w - 12.0).max(120.0);
@@ -247,11 +249,14 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], (1.0, theme::border()));
     let mut x = head.left() + 6.0;
     let mut head_cols = Vec::new();
-    for (i, label) in ["#", "Title", "Artist", "Album", "", "Time"].iter().enumerate() {
+    for (i, label) in ["", "Title", "Artist", "Album", "", "Time"].iter().enumerate() {
         let cell = Rect::from_min_size(Pos2::new(x, head.top()), Vec2::new(cols[i] - 8.0, head.height()));
         x += cols[i];
         let font = FontId::proportional(11.0);
-        if i == 0 || i == 5 {
+        if i == 0 {
+            // The covers switch stands in for the "#".
+            tracklist::covers_toggle(app, ui, cell);
+        } else if i == 5 {
             clipped_text_right(ui, cell, label, font, theme::text_3());
         } else {
             clipped_text(ui, cell, label, font, theme::text_3());
@@ -267,21 +272,25 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     let dragged_line = tracklist::column_lines(app, ui, head, layout, &head_cols);
 
     let playing = app.player.current().map(|q| q.item.clone());
+    let paused = tracklist::paused(app);
     let mods = ui.input(|i| i.modifiers);
     let view = &mut app.my_view;
     let mut play_from: Option<usize> = None;
+    let mut toggle = false;
     let mut download: Option<OnlineItem> = None;
     let mut drag: Option<Vec<Item>> = None;
     let mut menu_actions: Vec<Action> = Vec::new();
     let mut toast: Option<String> = None;
 
     ui.spacing_mut().item_spacing.y = 0.0;
-    let out = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("mylist").show_rows(ui, ROW_H, rows.len(), |ui, range| {
+    let scroll = view.place.area(egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("mylist"), row_h);
+    let out = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
+        view.place.keep(ui, row_h);
         for row in range {
             let item = &items[rows[row]];
             let s = &shown[rows[row]];
             let k = key(item);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click_and_drag());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
             let is_playing = match (&playing, item) {
                 (Some(Item::Online(p)), Item::Online(o)) => p.video_id == o.video_id,
                 (Some(Item::Local { id }), _) => s.local == Some(*id),
@@ -299,12 +308,21 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
             let small = FontId::proportional(12.5);
             let mut x = rect.left() + 6.0;
             let mut cell = |i: usize| {
-                let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cols[i] - 8.0, ROW_H));
+                let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cols[i] - 8.0, row_h));
                 x += cols[i];
                 r
             };
             let (c_num, c_title, c_artist, c_album, c_status, c_time) = (cell(0), cell(1), cell(2), cell(3), cell(4), cell(5));
-            if is_playing {
+            let now = is_playing.then_some(paused);
+            let mut cover_rect = Rect::NOTHING;
+            if covers {
+                let key = match item {
+                    Item::Online(o) => tracklist::online_cover(&lib, o, s.local),
+                    Item::Local { .. } => s.local.and_then(|id| tracklist::file_cover(&lib, id)),
+                    Item::Station(st) => st.image.clone().map(ImgKey::Web),
+                };
+                cover_rect = tracklist::row_cover(ui, &mut app.images, c_num, key, &s.artist, resp.hovered() && !s.missing, now, accent.text);
+            } else if is_playing {
                 let icon = if app.player.status == crate::player::Status::Playing { "▶" } else { "❚❚" };
                 ui.painter().text(c_num.right_center(), Align2::RIGHT_CENTER, icon, FontId::proportional(11.0), accent.text);
             } else {
@@ -345,7 +363,19 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
                 }
             }
 
-            if resp.clicked() && !on_button {
+            // A missing file's cover does nothing (there's nothing to play).
+            let on_cover = !s.missing && resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
+            if resp.clicked() && on_cover {
+                // The cover plays the song, or pauses / resumes it while it's the one playing.
+                // The second click of a double-click is left alone, or it would pause it again.
+                if !resp.double_clicked() {
+                    if is_playing {
+                        toggle = true;
+                    } else {
+                        play_from = Some(rows[row]);
+                    }
+                }
+            } else if resp.clicked() && !on_button {
                 if mods.shift {
                     if let Some(a) = view.anchor {
                         if !mods.command {
@@ -366,7 +396,7 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
                     view.anchor = Some(row);
                 }
             }
-            if resp.double_clicked() && !on_button && !s.missing {
+            if resp.double_clicked() && !on_button && !on_cover && !s.missing {
                 play_from = Some(rows[row]);
             }
             if resp.drag_started() {
@@ -383,6 +413,8 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
                 view.selected.insert(k.clone());
                 view.anchor = Some(row);
             }
+            let over_cover = !s.missing && resp.hovered() && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| cover_rect.contains(p));
+            let resp = if over_cover { resp.on_hover_text(tracklist::cover_tip(now)).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
             resp.context_menu(|ui| {
                 let chosen: Vec<Item> = rows.iter().map(|&i| &items[i]).filter(|i| view.selected.contains(&key(i))).cloned().collect();
                 let chosen = if chosen.is_empty() { vec![item.clone()] } else { chosen };
@@ -443,8 +475,12 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
             });
         }
     });
+    view.place.update(&out);
     if let Some(x) = dragged_line {
         ui.painter().vline(x, head.bottom()..=out.inner_rect.bottom(), (1.0, accent.main.gamma_multiply(0.6)));
+    }
+    if toggle {
+        app.player.toggle();
     }
     if let Some(at) = play_from {
         let start = items[..at].iter().filter(|i| playable(&lib, i)).count();

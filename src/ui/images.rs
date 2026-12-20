@@ -1,12 +1,15 @@
 //! Cover art textures: decoded on worker threads, uploaded to the GPU on demand, and dropped
-//! again when they haven't been drawn for a while (so memory stays small).
+//! again when they haven't been drawn for a while (so memory stays small). The newest request
+//! is loaded first: scrolling through a long list asks for lots of covers, and the ones on
+//! screen now shouldn't wait behind the ones scrolled past.
 
 use crate::app_state::Core;
 use crate::covers;
 use egui::{ColorImage, TextureHandle, TextureOptions};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImgKey {
@@ -30,9 +33,26 @@ enum Slot {
 
 pub struct Images {
     slots: HashMap<ImgKey, Slot>,
-    tx: mpsc::Sender<ImgKey>,
-    done: Arc<Mutex<Vec<(ImgKey, Option<ColorImage>)>>>,
+    requests: Arc<Requests>,
+    done: Arc<Mutex<Vec<(ImgKey, Loaded)>>>,
     frame: u64,
+}
+
+/// Images waiting for a worker, newest last.
+#[derive(Default)]
+struct Requests {
+    waiting: Mutex<Vec<(ImgKey, Instant)>>,
+    added: Condvar,
+}
+
+/// A request that waited longer than this is dropped unloaded (it was most likely scrolled
+/// past); if it's still drawn, drawing it asks again.
+const STALE: Duration = Duration::from_millis(1500);
+
+enum Loaded {
+    Image(ColorImage),
+    Missing,
+    Dropped,
 }
 
 /// Longest side textures are scaled down to, per kind.
@@ -48,18 +68,27 @@ const KEEP: usize = 220;
 
 impl Images {
     pub fn new(core: Arc<Core>, ctx: egui::Context) -> Images {
-        let (tx, rx) = mpsc::channel::<ImgKey>();
-        let rx = Arc::new(Mutex::new(rx));
+        let requests = Arc::new(Requests::default());
         let done = Arc::new(Mutex::new(Vec::new()));
         for n in 0..2 {
-            let (rx, done, core, ctx) = (rx.clone(), done.clone(), core.clone(), ctx.clone());
+            let (requests, done, core, ctx) = (requests.clone(), done.clone(), core.clone(), ctx.clone());
             std::thread::Builder::new()
                 .name(format!("images-{n}"))
                 .spawn(move || loop {
-                    let key = match rx.lock().recv() {
-                        Ok(k) => k,
-                        Err(_) => return,
+                    let (key, asked) = {
+                        let mut waiting = requests.waiting.lock();
+                        loop {
+                            match waiting.pop() {
+                                Some(r) => break r,
+                                None => requests.added.wait(&mut waiting),
+                            }
+                        }
                     };
+                    if asked.elapsed() > STALE {
+                        done.lock().push((key, Loaded::Dropped));
+                        ctx.request_repaint();
+                        continue;
+                    }
                     let bytes = match &key {
                         ImgKey::Thumb(id) => covers::track_cover(&core, *id, true),
                         ImgKey::Cover(id) => covers::track_cover(&core, *id, false),
@@ -68,12 +97,12 @@ impl Images {
                         ImgKey::File(path) => covers::file_image(path),
                     };
                     let img = bytes.and_then(|b| decode(&b, max_side(&key)));
-                    done.lock().push((key, img));
+                    done.lock().push((key, img.map_or(Loaded::Missing, Loaded::Image)));
                     ctx.request_repaint();
                 })
                 .expect("spawn image thread");
         }
-        Images { slots: HashMap::new(), tx, done, frame: 0 }
+        Images { slots: HashMap::new(), requests, done, frame: 0 }
     }
 
     /// Call once per frame: uploads finished images and forgets ones not drawn lately.
@@ -82,8 +111,12 @@ impl Images {
         let finished = std::mem::take(&mut *self.done.lock());
         for (key, img) in finished {
             let slot = match img {
-                Some(img) => Slot::Ready(ctx.load_texture(format!("{key:?}"), img, TextureOptions::LINEAR), self.frame),
-                None => Slot::Missing,
+                Loaded::Image(img) => Slot::Ready(ctx.load_texture(format!("{key:?}"), img, TextureOptions::LINEAR), self.frame),
+                Loaded::Missing => Slot::Missing,
+                Loaded::Dropped => {
+                    self.slots.remove(&key);
+                    continue;
+                }
             };
             self.slots.insert(key, slot);
         }
@@ -111,7 +144,8 @@ impl Images {
             Some(_) => None,
             None => {
                 self.slots.insert(key.clone(), Slot::Loading);
-                let _ = self.tx.send(key.clone());
+                self.requests.waiting.lock().push((key.clone(), Instant::now()));
+                self.requests.added.notify_one();
                 None
             }
         }
