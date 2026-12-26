@@ -3,7 +3,7 @@
 # Playr
 
 A lightweight music player for **Windows and Linux**, built around files named like
-**`ALESTORM chomp chomp.mp3`**: band in capitals, then the song.
+**`ACDC back in black.mp3`**: band in capitals, then the song.
 
 Written entirely in **Rust**, with a native interface (egui) and its own audio engine. No web view,
 about 100 MB of memory and next to no CPU.
