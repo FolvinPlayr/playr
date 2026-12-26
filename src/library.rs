@@ -2,30 +2,27 @@
 //! snapshot (songs + bands + folder playlists) that the UI reads.
 
 use crate::app_state::Core;
+use crate::events::Event;
 use crate::stats::{self, PlayRec, TrackStats};
 use crate::{naming, tags, util};
 use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct TrackOut {
     pub id: i64,
     pub path: String,
     pub folder: String,
     pub file_name: String,
     pub ext: String,
-    pub size: i64,
     pub mtime: i64,
     pub duration: f64,
-    pub bitrate: Option<i64>,
     pub has_cover: bool,
     /// Fingerprint of the cover image (the same picture on many songs has the same value).
     pub cover_hash: Option<String>,
@@ -36,14 +33,12 @@ pub struct TrackOut {
     pub title: String,
     pub album: Option<String>,
     pub genre: Option<String>,
-    pub year: Option<i64>,
     pub tag_artist: Option<String>,
     pub tag_title: Option<String>,
     pub stats: TrackStats,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PlaylistFolderOut {
     pub path: String,
     pub recursive: bool,
@@ -51,14 +46,12 @@ pub struct PlaylistFolderOut {
     pub songs: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PlaylistOut {
     pub id: i64,
     pub name: String,
     /// First folder (for places that need just one).
     pub path: String,
-    pub recursive: bool,
     /// All folders exist on disk.
     pub exists: bool,
     pub folders: Vec<PlaylistFolderOut>,
@@ -67,15 +60,13 @@ pub struct PlaylistOut {
     pub track_ids: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct AliasOut {
     pub alias_key: String,
     pub target_name: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct YtExportOut {
     pub yt_playlist_id: String,
     /// Songs in the folder not on YouTube yet (being found, or waiting for you to check).
@@ -84,16 +75,13 @@ pub struct YtExportOut {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub version: u64,
     pub tracks: Vec<TrackOut>,
     pub playlists: Vec<PlaylistOut>,
-    pub folders: Vec<String>,
     pub aliases: Vec<AliasOut>,
     pub scanning: bool,
-    #[serde(skip)]
     pub index: HashMap<i64, usize>,
     /// Playlists made by hand.
     pub my_playlists: Vec<crate::myplaylists::MyPlaylistOut>,
@@ -102,10 +90,8 @@ pub struct Snapshot {
     /// Folder playlists kept in sync with a copy on YouTube, by playlist id.
     pub yt_exports: HashMap<i64, YtExportOut>,
     /// Songs known to be a YouTube video: video id → track id.
-    #[serde(skip)]
     pub yt_links: HashMap<String, i64>,
     /// `ytplaylists::song_key` → track id, to spot online songs you already have.
-    #[serde(skip)]
     pub by_song: HashMap<String, i64>,
 }
 
@@ -191,15 +177,12 @@ struct Row {
     folder: String,
     file_name: String,
     ext: String,
-    size: i64,
     mtime: i64,
     duration: f64,
-    bitrate: Option<i64>,
     tag_title: Option<String>,
     tag_artist: Option<String>,
     tag_album: Option<String>,
     tag_genre: Option<String>,
-    tag_year: Option<i64>,
     has_cover: bool,
     added_at: i64,
     manual_rating: Option<f64>,
@@ -232,8 +215,8 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
     let (rows, plays, aliases, playlists) = {
         let conn = core.db.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, path, folder, file_name, ext, size, mtime, duration, bitrate, tag_title, tag_artist, \
-             tag_album, tag_genre, tag_year, has_cover, added_at, manual_rating, cover_hash \
+            "SELECT id, path, folder, file_name, ext, mtime, duration, tag_title, tag_artist, tag_album, tag_genre, \
+             has_cover, added_at, manual_rating, cover_hash \
              FROM tracks WHERE kind = 'local' AND missing_since IS NULL",
         )?;
         let rows = stmt
@@ -244,19 +227,16 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
                     folder: r.get(2)?,
                     file_name: r.get(3)?,
                     ext: r.get(4)?,
-                    size: r.get(5)?,
-                    mtime: r.get(6)?,
-                    duration: r.get(7)?,
-                    bitrate: r.get(8)?,
-                    tag_title: r.get(9)?,
-                    tag_artist: r.get(10)?,
-                    tag_album: r.get(11)?,
-                    tag_genre: r.get(12)?,
-                    tag_year: r.get(13)?,
-                    has_cover: r.get::<_, i64>(14)? != 0,
-                    added_at: r.get(15)?,
-                    manual_rating: r.get(16)?,
-                    cover_hash: r.get(17)?,
+                    mtime: r.get(5)?,
+                    duration: r.get(6)?,
+                    tag_title: r.get(7)?,
+                    tag_artist: r.get(8)?,
+                    tag_album: r.get(9)?,
+                    tag_genre: r.get(10)?,
+                    has_cover: r.get::<_, i64>(11)? != 0,
+                    added_at: r.get(12)?,
+                    manual_rating: r.get(13)?,
+                    cover_hash: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -316,10 +296,8 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
                 folder: r.folder,
                 file_name: r.file_name,
                 ext: r.ext,
-                size: r.size,
                 mtime: r.mtime,
                 duration: r.duration,
-                bitrate: r.bitrate,
                 has_cover: r.has_cover,
                 cover_hash: r.cover_hash,
                 added_at: r.added_at,
@@ -328,20 +306,14 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
                 title: if title.is_empty() { "Untitled".into() } else { title },
                 album: r.tag_album,
                 genre: r.tag_genre,
-                year: r.tag_year,
                 tag_artist: r.tag_artist,
                 tag_title: r.tag_title,
                 stats,
             }
         })
         .collect();
-    tracks.sort_by(|a, b| {
-        a.band_key
-            .is_empty()
-            .cmp(&b.band_key.is_empty())
-            .then_with(|| a.band_key.cmp(&b.band_key))
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-    });
+    // Unknown bands last; each title lower-cased once, not on every comparison.
+    tracks.sort_by_cached_key(|t| (t.band_key.is_empty(), t.band_key.clone(), t.title.to_lowercase()));
     let index = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let yt_links = crate::ytplaylists::load_links(&core.db.lock(), &tracks)?;
     let by_song = tracks.iter().map(|t| (crate::ytplaylists::song_key(&t.band, &t.title), t.id)).collect();
@@ -367,7 +339,6 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
                     .collect(),
                 exists: folders.iter().all(|f| f.exists),
                 path: folders.first().map(|f| f.path.clone()).unwrap_or_default(),
-                recursive: folders.first().is_none_or(|f| f.recursive),
                 folders,
                 id: p.id,
                 name: p.name,
@@ -393,7 +364,6 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
         version: core.next_version(),
         tracks,
         playlists,
-        folders: settings.library_folders.clone(),
         aliases: alias_list,
         scanning: core.scanning.load(Ordering::SeqCst),
         index,
@@ -408,9 +378,8 @@ pub fn build_snapshot(core: &Core) -> Result<Snapshot> {
 /// Rebuilds the snapshot and tells the UI.
 pub fn refresh(core: &Core) -> Result<()> {
     let snap = build_snapshot(core)?;
-    let version = snap.version;
     *core.snapshot.write() = Arc::new(snap);
-    core.emit("library-updated", version);
+    core.emit(Event::LibraryUpdated);
     Ok(())
 }
 
@@ -422,7 +391,7 @@ pub fn patch_stats(core: &Core, track_id: i64, stats: TrackStats) {
         snap.tracks[i].stats = stats;
     }
     drop(guard);
-    core.emit("stats-updated", track_id);
+    core.emit(Event::StatsUpdated);
 }
 
 #[derive(Debug, Clone)]
@@ -488,15 +457,13 @@ fn walk(root: &Path, recursive: bool, out: &mut HashMap<String, Found>) {
     }
 }
 
-fn read_many(core: &Core, files: &[Found]) -> Vec<tags::FileInfo> {
+fn read_many(files: &[Found]) -> Vec<tags::FileInfo> {
     let n = files.len();
     if n == 0 {
         return Vec::new();
     }
-    let ffprobe = core.tools.read().ffprobe.clone();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8).min(n);
     let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<tags::FileInfo>>> = (0..n).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -505,9 +472,8 @@ fn read_many(core: &Core, files: &[Found]) -> Vec<tags::FileInfo> {
                 if i >= n {
                     break;
                 }
-                let info = tags::read_info(Path::new(&files[i].path), ffprobe.as_deref());
+                let info = tags::read_info(Path::new(&files[i].path));
                 *results[i].lock() = Some(info);
-                done.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
@@ -524,8 +490,7 @@ struct DbFile {
     missing: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ScanReport {
     pub added: usize,
     pub updated: usize,
@@ -547,15 +512,29 @@ fn write_info(conn: &Connection, id: i64, f: &Found, info: &tags::FileInfo) -> r
     )
 }
 
+/// Shows the library as being scanned for as long as it's alive, however the scan ends.
+struct Scanning<'a>(&'a Core);
+
+impl<'a> Scanning<'a> {
+    fn start(core: &'a Core) -> Scanning<'a> {
+        core.scanning.store(true, Ordering::SeqCst);
+        core.emit(Event::ScanState(true));
+        Scanning(core)
+    }
+}
+
+impl Drop for Scanning<'_> {
+    fn drop(&mut self) {
+        self.0.scanning.store(false, Ordering::SeqCst);
+        self.0.emit(Event::ScanState(false));
+    }
+}
+
 /// Brings the database in line with what's on disk. Moved/renamed files keep their history.
 pub fn reconcile(core: &Core) -> Result<ScanReport> {
     let _guard = core.scan_lock.lock();
-    core.scanning.store(true, Ordering::SeqCst);
-    core.emit("scan-state", true);
-    let result = reconcile_inner(core);
-    core.scanning.store(false, Ordering::SeqCst);
-    core.emit("scan-state", false);
-    result
+    let _scanning = Scanning::start(core);
+    reconcile_inner(core)
 }
 
 fn reconcile_inner(core: &Core) -> Result<ScanReport> {
@@ -621,7 +600,7 @@ fn reconcile_inner(core: &Core) -> Result<ScanReport> {
     // Read tags outside the database lock (this is the slow part).
     let mut to_read: Vec<Found> = changed.iter().map(|(_, f)| f.clone()).collect();
     to_read.extend(check_now.iter().cloned());
-    let infos = read_many(core, &to_read);
+    let infos = read_many(&to_read);
     let (changed_infos, new_infos) = infos.split_at(changed.len());
 
     let now = util::now();
@@ -684,7 +663,7 @@ pub fn rescan_and_publish(core: &Core) -> Result<ScanReport> {
     let report = reconcile(core)?;
     refresh(core)?;
     if report.added + report.removed + report.moved > 0 {
-        core.emit("scan-report", report);
+        core.emit(Event::ScanReport(report));
     }
     enrich(core)?;
     Ok(report)
@@ -705,8 +684,7 @@ pub fn enrich(core: &Core) -> Result<usize> {
         return Ok(0);
     }
     let total = pending.len();
-    core.scanning.store(true, Ordering::SeqCst);
-    core.emit("scan-state", true);
+    let scanning = Scanning::start(core);
     let mut done = 0;
     let mut last_publish = std::time::Instant::now();
     for batch in pending.chunks(48) {
@@ -725,7 +703,7 @@ pub fn enrich(core: &Core) -> Result<usize> {
                 })
             })
             .collect();
-        let infos = read_many(core, &files);
+        let infos = read_many(&files);
         {
             let mut conn = core.db.lock();
             let tx = conn.transaction()?;
@@ -742,14 +720,13 @@ pub fn enrich(core: &Core) -> Result<usize> {
             tx.commit()?;
         }
         done += batch.len();
-        core.emit("scan-progress", serde_json::json!({ "done": done.min(total), "total": total }));
+        core.emit(Event::ScanProgress { done: done.min(total), total });
         if last_publish.elapsed() > std::time::Duration::from_millis(1500) || done >= total {
             refresh(core)?;
             last_publish = std::time::Instant::now();
         }
     }
-    core.scanning.store(false, Ordering::SeqCst);
-    core.emit("scan-state", false);
+    drop(scanning);
     refresh(core)?;
     Ok(total)
 }
@@ -757,8 +734,7 @@ pub fn enrich(core: &Core) -> Result<usize> {
 /// Re-reads one file's tags into the database right away (after we edited it).
 pub fn reread_file(core: &Core, id: i64, path: &Path) -> Result<()> {
     let meta = std::fs::metadata(path)?;
-    let ffprobe = core.tools.read().ffprobe.clone();
-    let info = tags::read_info(path, ffprobe.as_deref());
+    let info = tags::read_info(path);
     let f = Found {
         path: util::path_str(path),
         folder: path.parent().map(util::path_str).unwrap_or_default(),

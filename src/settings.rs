@@ -24,7 +24,7 @@ pub struct Settings {
     pub embed_cover: bool,
     /// Explicit tool locations (empty = find automatically).
     pub ytdlp_path: Option<String>,
-    pub ffmpeg_path: Option<String>,
+    pub deno_path: Option<String>,
     /// Browser (or cookies.txt file) whose YouTube sign-in yt-dlp borrows when YouTube asks
     /// Playr to prove it isn't a bot, and to read private playlists. None = never sign in.
     pub youtube_sign_in: Option<String>,
@@ -35,8 +35,6 @@ pub struct Settings {
     pub delete_original_after_convert: bool,
     /// Custom keyboard shortcuts: action id → key combos (empty = defaults).
     pub keybinds: std::collections::HashMap<String, Vec<String>>,
-    /// Look of the interface: "default", or "bog" / "bog_winter" / "bog_fall".
-    pub skin: String,
     /// Interface zoom factor.
     pub ui_zoom: f64,
     /// How many radio slots the Mixes n' Radio page has.
@@ -56,12 +54,11 @@ impl Default for Settings {
             name_style: "band_title".into(),
             embed_cover: true,
             ytdlp_path: None,
-            ffmpeg_path: None,
+            deno_path: None,
             youtube_sign_in: None,
             youtube_account: None,
             delete_original_after_convert: true,
             keybinds: Default::default(),
-            skin: "default".into(),
             ui_zoom: 1.0,
             radio_slots: 4,
         }
@@ -74,12 +71,4 @@ pub struct YoutubeAccount {
     pub key: String,
     /// "Folvin (@folvin)", for when it isn't signed in any more.
     pub name: String,
-}
-
-pub fn mp3_quality_args(q: &str) -> Vec<String> {
-    match q {
-        "320" | "256" | "192" | "128" => vec!["-b:a".into(), format!("{q}k")],
-        "v2" => vec!["-q:a".into(), "2".into()],
-        _ => vec!["-q:a".into(), "0".into()],
-    }
 }

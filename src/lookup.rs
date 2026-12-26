@@ -5,9 +5,10 @@
 //! counts towards its title and artist.
 
 use crate::model::norm;
+use crate::net::get_json;
 use crate::shazam::Heard;
 use crate::youtube;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -308,21 +309,6 @@ struct Cand {
 
 const MB_UA: &str = "Playr/1.0 (desktop music player)";
 
-pub(crate) fn get_json(url: &str, query: &[(&str, &str)], user_agent: Option<&str>) -> Result<Value> {
-    let mut req = youtube::agent().get(url);
-    if let Some(ua) = user_agent {
-        req = req.header("User-Agent", ua);
-    }
-    for (k, v) in query {
-        req = req.query(*k, *v);
-    }
-    let mut resp = req.call()?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status().as_u16());
-    }
-    Ok(resp.body_mut().with_config().limit(8 * 1024 * 1024).read_json()?)
-}
-
 /// Keeps requests to one service at least `gap` apart (they ban clients that go faster).
 pub(crate) fn throttle(slot: &Mutex<Option<Instant>>, gap: Duration) {
     let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,7 +372,7 @@ fn musicbrainz(artist: &str, title: &str, variant: bool, duration: Option<f64>) 
         let duration = rec["length"].as_f64().map(|ms| ms / 1000.0);
         let mut tags: Vec<(i64, String)> =
             rec["tags"].as_array().into_iter().flatten().filter_map(|t| Some((t["count"].as_i64().unwrap_or(0), t["name"].as_str()?.to_string()))).collect();
-        tags.sort_by(|a, b| b.0.cmp(&a.0));
+        tags.sort_by_key(|t| std::cmp::Reverse(t.0));
         let genres: Vec<String> = tags.into_iter().take(6).map(|(_, n)| title_case(&n)).collect();
         for rel in rec["releases"].as_array().into_iter().flatten() {
             if rel["status"].as_str().is_some_and(|s| s != "Official") {
@@ -696,7 +682,7 @@ pub fn lookup(artist: &str, title: &str, duration: Option<f64>, heard: Option<He
         // is a different length), but keep them all if none fit.
         if let Some(d) = duration.filter(|d| *d > 1.0) {
             if list.iter().any(|c| c.duration.is_some_and(|x| duration_close(d, x))) {
-                list.retain(|c| c.duration.map_or(true, |x| duration_close(d, x)));
+                list.retain(|c| c.duration.is_none_or(|x| duration_close(d, x)));
             }
         }
         if !list.is_empty() {

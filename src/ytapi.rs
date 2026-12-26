@@ -37,8 +37,7 @@ struct Account {
     likes_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct AccountStatus {
     /// A Google Cloud client (ID + secret) has been given.
     pub has_client: bool,
@@ -120,7 +119,7 @@ pub fn set_client(core: &Core, id: &str, secret: &str) -> Result<()> {
 pub fn unlink(core: &Core) -> Result<()> {
     let mut acc = load(core);
     if let Some(token) = acc.refresh_token.take() {
-        let _ = youtube::agent().post(REVOKE_URL).send_form([("token", token.as_str())]);
+        let _ = crate::net::agent().post(REVOKE_URL).send_form([("token", token.as_str())]);
     }
     acc.channel = None;
     acc.likes_id = None;
@@ -235,7 +234,7 @@ fn respond(stream: &mut TcpStream, status: &str, text: &str) {
 }
 
 fn token_request(form: &[(&str, &str)]) -> Result<Value> {
-    let mut resp = youtube::agent().post(TOKEN_URL).send_form(form.iter().copied()).context("couldn't reach Google")?;
+    let mut resp = crate::net::agent().post(TOKEN_URL).send_form(form.iter().copied()).context("couldn't reach Google")?;
     let ok = resp.status().is_success();
     let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
     if !ok {
@@ -288,13 +287,13 @@ fn api_call(core: &Core, method: &str, path: &str, query: &[(&str, &str)], body:
     let url = format!("{API}/{path}");
     let auth = format!("Bearer {token}");
     let mut resp = if method == "POST" {
-        let mut req = youtube::agent().post(&url).header("Authorization", &auth);
+        let mut req = crate::net::agent().post(&url).header("Authorization", &auth);
         for (k, v) in query {
             req = req.query(*k, *v);
         }
         req.send_json(body.unwrap_or(&json!({})))
     } else {
-        let mut req = youtube::agent().get(&url).header("Authorization", &auth);
+        let mut req = crate::net::agent().get(&url).header("Authorization", &auth);
         for (k, v) in query {
             req = req.query(*k, *v);
         }
@@ -319,7 +318,7 @@ fn api_post(core: &Core, path: &str, query: &[(&str, &str)], body: &Value) -> Re
 
 fn api_delete(core: &Core, path: &str, query: &[(&str, &str)]) -> Result<()> {
     let token = access_token(core)?;
-    let mut req = youtube::agent().delete(&format!("{API}/{path}")).header("Authorization", &format!("Bearer {token}"));
+    let mut req = crate::net::agent().delete(&format!("{API}/{path}")).header("Authorization", &format!("Bearer {token}"));
     for (k, v) in query {
         req = req.query(*k, *v);
     }
@@ -351,8 +350,7 @@ fn api_error(status: u16, v: &Value) -> ApiError {
 // ---------------------------------------------------------------------------------------------
 // Playlists
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct AccountPlaylist {
     pub id: String,
     pub title: String,

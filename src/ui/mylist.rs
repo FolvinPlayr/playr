@@ -1,6 +1,7 @@
 //! A playlist made by hand: songs dragged onto it from any list, your files and online songs
-//! alike. Click / Ctrl / Shift to select, double-click to play, drag onto the queue or another
-//! playlist, right-click for more; the ⬇ on an online song's row downloads it.
+//! alike. Its song table (`list`) also shows the Mixes n' Radio mixes and the YouTube
+//! playlists: click / Ctrl / Shift to select, double-click to play, drag onto the queue or
+//! another playlist, right-click for more; the ⬇ on an online song's row downloads it.
 
 use super::actions::{self, plural, Action};
 use super::images::ImgKey;
@@ -18,10 +19,7 @@ use std::collections::HashSet;
 pub struct MyListView {
     id: Option<i64>,
     pub filter: String,
-    /// Selected songs (`key`).
-    selected: HashSet<String>,
-    anchor: Option<usize>,
-    place: tracklist::KeepPlace,
+    pub table: TableState,
 }
 
 impl MyListView {
@@ -30,6 +28,15 @@ impl MyListView {
             *self = MyListView { id: Some(id), ..Default::default() };
         }
     }
+}
+
+/// What a song table remembers between frames.
+#[derive(Default)]
+pub struct TableState {
+    /// Selected songs (`key`).
+    selected: HashSet<String>,
+    anchor: Option<usize>,
+    place: tracklist::KeepPlace,
 }
 
 /// Tells songs apart (a playlist has each song once).
@@ -83,6 +90,29 @@ pub(super) fn shown_named(lib: &Library, names: &std::collections::HashMap<i64, 
             missing: false,
         },
         Item::Station(st) => Shown { title: st.name.clone(), artist: st.kind_label().into(), album: String::new(), duration: None, local: None, missing: false },
+    }
+}
+
+/// The picture of the song that's playing, if it's one of these: it stands in for the list's
+/// own in the page's header, as on the song pages. `shown` are the items' rows.
+pub(super) fn playing_art(app: &App, items: &[Item], shown: &[Shown]) -> Option<ImgKey> {
+    let playing = &app.player.current()?.item;
+    let i = items.iter().zip(shown).position(|(item, s)| is_playing(playing, item, s))?;
+    if let Some(t) = shown[i].local.and_then(|id| app.lib.track(id)).filter(|t| t.has_cover) {
+        return Some(ImgKey::Cover(t.id));
+    }
+    match (&items[i], playing) {
+        (Item::Online(o), _) | (_, Item::Online(o)) => o.thumbnail_large.clone().or(o.thumbnail.clone()).map(ImgKey::Web),
+        _ => None,
+    }
+}
+
+/// Whether the row `s` of `item` is the song that's playing.
+fn is_playing(playing: &Item, item: &Item, s: &Shown) -> bool {
+    match (playing, item) {
+        (Item::Online(p), Item::Online(o)) => p.video_id == o.video_id,
+        (Item::Local { id }, _) => s.local == Some(*id),
+        _ => false,
     }
 }
 
@@ -140,7 +170,7 @@ pub fn show(app: &mut App, ui: &mut Ui, id: i64) {
             ui.add_space(20.0);
             ui.label(
                 RichText::new(format!(
-                    "No songs yet. Drag songs from any list — your songs, a band, a YouTube playlist — and drop them on “{}” in the sidebar.",
+                    "No songs yet. Drag songs from any list onto “{}” in the sidebar.",
                     pl.name
                 ))
                 .color(theme::text_3()),
@@ -152,11 +182,6 @@ pub fn show(app: &mut App, ui: &mut Ui, id: i64) {
             if widgets::escaped(ui, &resp) {
                 app.my_view.filter.clear();
             }
-            ui.label(
-                RichText::new("Add songs by dropping them on the mix in the sidebar · ☁ = streams from YouTube, ✔ = you have it, it plays from your file")
-                    .size(11.5)
-                    .color(theme::text_3()),
-            );
         });
         ui.add_space(4.0);
         if rows.is_empty() {
@@ -164,7 +189,7 @@ pub fn show(app: &mut App, ui: &mut Ui, id: i64) {
             ui.label(RichText::new("No songs match the filter.").color(theme::text_3()));
             return;
         }
-        list(app, ui, &pl.items, Some(pl.id), &shown, &rows, &ctx);
+        list(app, ui, |app| &mut app.my_view.table, &pl.items, &shown, &rows, &ctx);
     });
 }
 
@@ -173,7 +198,12 @@ fn header(app: &mut App, ui: &mut Ui, pl: &MyPlaylistOut, shown: &[Shown], ctx: 
     let lib = app.lib.clone();
     let duration: f64 = shown.iter().filter_map(|s| s.duration).sum();
     let streamed = missing_online(&lib, &pl.items);
-    widgets::page_header(app, ui, |app, ui, rect, _| art(app, ui, pl, rect, theme::radius()), |app, ui| {
+    let playing = playing_art(app, &pl.items, shown);
+    let picture = |app: &mut App, ui: &mut Ui, rect: Rect, _: egui::Response| match playing {
+        Some(key) => widgets::playing_picture(app, ui, key, rect, &pl.name, theme::radius()),
+        None => art(app, ui, pl, rect, theme::radius()),
+    };
+    widgets::page_header(app, ui, picture, |app, ui| {
         // In a row like the other pages' kickers, so the header is as tall as theirs.
         ui.horizontal(|ui| ui.label(RichText::new("CUSTOM MIX").size(10.5).color(theme::text_3()).strong()));
         ui.label(RichText::new(&pl.name).size(24.0).strong());
@@ -191,7 +221,7 @@ fn header(app: &mut App, ui: &mut Ui, pl: &MyPlaylistOut, shown: &[Shown], ctx: 
             if ui.add_enabled(enabled, egui::Button::new("▶  Play")).clicked() {
                 app.actions.push(Action::PlayItems { items: play_items(&lib, &pl.items), start: None, shuffle: Some(false), ctx: Some(ctx.clone()) });
             }
-            if !streamed.is_empty() && ui.button(format!("⬇  Download {}", plural(streamed.len(), "song"))).on_hover_text("Save the online songs you don't have yet").clicked() {
+            if !streamed.is_empty() && ui.button(format!("⬇  {} missing", streamed.len())).on_hover_text("Download the online songs you don't have yet").clicked() {
                 app.actions.push(Action::YtDownload { label: pl.name.clone(), items: streamed.clone() });
             }
             let id = pl.id;
@@ -224,9 +254,20 @@ pub fn art(app: &mut App, ui: &Ui, pl: &MyPlaylistOut, rect: Rect, radius: u8) {
     }
 }
 
-/// The song table. `mine`: the hand-made playlist these are (their menu can take songs out of
-/// it); None for lists that are only shown (a mix on the Mixes n' Radio page).
-pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>, shown: &[Shown], rows: &[usize], ctx: &Context) {
+/// The song table. `table`: where its state is kept. `ctx` tells what the songs are: a
+/// hand-made playlist's menu can take songs out of it, a YouTube playlist's too when it's yours
+/// (or made from Spotify); a mix on the Mixes n' Radio page is only shown.
+///
+/// Returns whether it's scrolled to its last rows (a mix goes on then).
+pub(super) fn list(
+    app: &mut App,
+    ui: &mut Ui,
+    table: fn(&mut App) -> &mut TableState,
+    items: &[Item],
+    shown: &[Shown],
+    rows: &[usize],
+    ctx: &Context,
+) -> bool {
     let accent = theme::accent(&app.settings.accent);
     let lib = app.lib.clone();
     let width = ui.available_width();
@@ -271,10 +312,13 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     }
     let dragged_line = tracklist::column_lines(app, ui, head, layout, &head_cols);
 
+    // Songs of a YouTube playlist all stream from there: no ☁ on every row.
+    let mark_streamed = !matches!(ctx.kind, Ctx::YouTube { .. });
     let playing = app.player.current().map(|q| q.item.clone());
     let paused = tracklist::paused(app);
     let mods = ui.input(|i| i.modifiers);
-    let view = &mut app.my_view;
+    // Taken out while drawing (the rows need the rest of the app too), put back after.
+    let mut view = std::mem::take(table(app));
     let mut play_from: Option<usize> = None;
     let mut toggle = false;
     let mut download: Option<OnlineItem> = None;
@@ -283,7 +327,8 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     let mut toast: Option<String> = None;
 
     ui.spacing_mut().item_spacing.y = 0.0;
-    let scroll = view.place.area(egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("mylist"), row_h);
+    // Each list scrolls on its own.
+    let scroll = view.place.area(egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("song-table", format!("{:?}", ctx.kind))), row_h);
     let out = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
         view.place.keep(ui, row_h);
         for row in range {
@@ -291,11 +336,7 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
             let s = &shown[rows[row]];
             let k = key(item);
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
-            let is_playing = match (&playing, item) {
-                (Some(Item::Online(p)), Item::Online(o)) => p.video_id == o.video_id,
-                (Some(Item::Local { id }), _) => s.local == Some(*id),
-                _ => false,
-            };
+            let is_playing = playing.as_ref().is_some_and(|p| is_playing(p, item, s));
             let selected = view.selected.contains(&k);
             let painter = ui.painter();
             if selected {
@@ -343,7 +384,7 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
             if s.missing {
                 let r = ui.interact(c_status, ui.scope_id().with(("missing", row)), Sense::hover());
                 ui.painter().text(c_status.center(), Align2::CENTER_CENTER, "⚠", FontId::proportional(12.0), theme::warn());
-                r.on_hover_text("Its file can't be found (a drive unplugged?). It's back when the file is.");
+                r.on_hover_text("Its file can't be found (a drive unplugged?)");
             } else if let Item::Online(o) = item {
                 if s.local.is_some() {
                     let r = ui.interact(c_status, ui.scope_id().with(("have", row)), Sense::hover());
@@ -358,7 +399,7 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
                     if b.on_hover_text("Download this song").clicked() {
                         download = Some(o.clone());
                     }
-                } else {
+                } else if mark_streamed {
                     ui.painter().text(c_status.center(), Align2::CENTER_CENTER, "☁", FontId::proportional(12.0), theme::text_3());
                 }
             }
@@ -450,32 +491,55 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
                         ui.close();
                     }
                 }
-                let links: Vec<String> = chosen
+                let video_ids: Vec<String> = chosen
                     .iter()
                     .filter_map(|i| match i {
-                        Item::Online(o) => Some(format!("https://music.youtube.com/watch?v={}", o.video_id)),
+                        Item::Online(o) => Some(o.video_id.clone()),
                         Item::Local { .. } | Item::Station(_) => None,
                     })
                     .collect();
-                if !links.is_empty() && ui.button(if links.len() == 1 { "📋  Copy link".to_string() } else { format!("📋  Copy {} links", links.len()) }).clicked() {
-                    ui.ctx().copy_text(links.join("\n"));
-                    toast = Some(if links.len() == 1 { "Link copied".to_string() } else { format!("{} links copied", links.len()) });
+                let links = video_ids.len();
+                if links > 0 && ui.button(if links == 1 { "📋  Copy link".to_string() } else { format!("📋  Copy {links} links") }).clicked() {
+                    let urls: Vec<String> = video_ids.iter().map(|v| format!("https://music.youtube.com/watch?v={v}")).collect();
+                    ui.ctx().copy_text(urls.join("\n"));
+                    toast = Some(if links == 1 { "Link copied".to_string() } else { format!("{links} links copied") });
                     ui.close();
                 }
-                if let Some(id) = mine {
-                    if ui
-                        .button(RichText::new(if one { "✕  Remove from this mix" } else { "✕  Remove these from this mix" }).color(theme::bad()))
-                        .on_hover_text("Only from the mix: your files stay")
-                        .clicked()
-                    {
-                        menu_actions.push(Action::MineRemoveItems { id, items: chosen.clone() });
-                        ui.close();
+                let remove = |ui: &mut Ui, hover: &str, what: &str| {
+                    let label = if one { format!("✕  Remove from this {what}") } else { format!("✕  Remove these from this {what}") };
+                    ui.button(RichText::new(label).color(theme::bad())).on_hover_text(hover).clicked()
+                };
+                match ctx.kind {
+                    Ctx::Mine { id } => {
+                        if remove(ui, "Your files stay", "mix") {
+                            menu_actions.push(Action::MineRemoveItems { id, items: chosen.clone() });
+                            ui.close();
+                        }
                     }
+                    Ctx::YouTube { id } => {
+                        let Some(pl) = lib.snap.yt_playlist(id) else { return };
+                        if pl.spotify().is_some() {
+                            if ui.button(if one { "⚠  Wrong song? Pick another…" } else { "⚠  Wrong songs? Pick others…" }).clicked() {
+                                menu_actions.push(Action::SpotifyRecheck { id, video_ids: video_ids.clone() });
+                                ui.close();
+                            }
+                            if remove(ui, "Only in Playr; syncing won't bring it back", "playlist") {
+                                menu_actions.push(Action::YtRemoveItems { id, video_ids });
+                                ui.close();
+                            }
+                        } else if pl.editable && remove(ui, "On YouTube too (your downloaded files stay)", "playlist") {
+                            menu_actions.push(Action::YtRemoveItems { id, video_ids });
+                            ui.close();
+                        }
+                    }
+                    _ => {}
                 }
             });
         }
     });
     view.place.update(&out);
+    *table(app) = view;
+    let at_end = out.state.clamped_offset().y + out.inner_rect.height() > out.content_size.y - 8.0 * row_h;
     if let Some(x) = dragged_line {
         ui.painter().vline(x, head.bottom()..=out.inner_rect.bottom(), (1.0, accent.main.gamma_multiply(0.6)));
     }
@@ -496,4 +560,5 @@ pub(super) fn list(app: &mut App, ui: &mut Ui, items: &[Item], mine: Option<i64>
     if let Some(t) = toast {
         app.toasts.info(t);
     }
+    at_end
 }

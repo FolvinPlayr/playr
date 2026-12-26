@@ -387,7 +387,7 @@ fn youtube_lyrics(video_id: &str) -> Result<Option<Answer>> {
 }
 
 fn search(query: &[(&str, &str)]) -> Result<Vec<Value>> {
-    let v = lookup::get_json(LRCLIB, query, Some(USER_AGENT))?;
+    let v = crate::net::get_json(LRCLIB, query, Some(USER_AGENT))?;
     Ok(v.as_array().cloned().unwrap_or_default())
 }
 
@@ -470,7 +470,7 @@ static NETEASE_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::M
 
 fn netease_get(path: &str, query: &[(&str, &str)]) -> Result<Value> {
     lookup::throttle(&NETEASE_LAST, std::time::Duration::from_millis(300));
-    let mut req = youtube::agent().get(format!("{NETEASE}{path}")).header("Referer", "https://music.163.com/");
+    let mut req = crate::net::agent().get(format!("{NETEASE}{path}")).header("Referer", "https://music.163.com/");
     for (k, v) in query {
         req = req.query(*k, *v);
     }
@@ -723,7 +723,7 @@ mod tests {
     #[ignore]
     fn live_by_sound() {
         let path = PathBuf::from(std::env::var("PLAYR_LYRICS_FILE").expect("PLAYR_LYRICS_FILE"));
-        let duration = Some(crate::tags::read_info(&path, None).duration).filter(|d| *d > 0.0);
+        let duration = Some(crate::tags::read_info(&path).duration).filter(|d| *d > 0.0);
         // A name that finds nothing, so only the sound can.
         let q = Query { path: Some(path), artist: "Zzqx".into(), title: "Qqzzxx".into(), duration, tags: None, video_id: None, key: None };
         let l = online(&q, None).unwrap().map(|a| a.lyrics());

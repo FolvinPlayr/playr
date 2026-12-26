@@ -8,11 +8,9 @@ use crate::player::{Item, OnlineItem};
 use crate::util;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct MyPlaylistOut {
     pub id: i64,
     pub name: String,

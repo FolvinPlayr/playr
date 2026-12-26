@@ -15,6 +15,7 @@ use crate::player::OnlineItem;
 use crate::settings::Settings;
 use crate::tags::{FileInfo, TagEdit};
 use egui::{Color32, RichText, Ui, Vec2};
+use std::collections::HashMap;
 
 pub enum PromptKind {
     RenameTrack(i64),
@@ -32,6 +33,8 @@ pub enum CoverTarget {
     Playlist(i64),
     /// Picked image goes into the open tag editor.
     Tags,
+    /// Picked image is the cover to add to song `id` in the "Fill tags online" dialog `token`.
+    Fill { token: u64, id: i64 },
 }
 
 const FIELDS: [(&str, &str); 8] = [
@@ -75,6 +78,19 @@ pub struct FillOnline {
     rows: Vec<FillRow>,
     overwrite: bool,
     add_covers: bool,
+    editing: Option<FillEdit>,
+}
+
+/// The found detail being changed right now (its row's `edits` follow every keystroke).
+struct FillEdit {
+    id: i64,
+    /// Index in FIELDS.
+    field: usize,
+    text: String,
+    /// The row's edit before this one, for Esc.
+    before: Option<String>,
+    /// Just opened: takes the keyboard on its first frame.
+    fresh: bool,
 }
 
 struct FillRow {
@@ -84,6 +100,11 @@ struct FillRow {
     selected: bool,
     /// Also save the details only one service had.
     use_unconfirmed: bool,
+    /// Details the user changed (index in FIELDS → their value). They're saved whether or not
+    /// a service confirmed them; an empty one leaves the song's own detail alone.
+    edits: HashMap<usize, String>,
+    /// A cover the user picked in place of the one found.
+    cover: Option<String>,
 }
 
 enum RowState {
@@ -111,6 +132,8 @@ pub enum Dialog {
     YtExport(Box<super::ytdialogs::Export>),
     SpotifyImport(Box<super::ytdialogs::SpotifyImport>),
     YtAddSongs(Box<super::ytdialogs::AddSongs>),
+    /// "Install yt-dlp and deno?"
+    InstallTools(Box<super::install::InstallTools>),
 }
 
 impl Dialog {
@@ -219,9 +242,11 @@ pub fn open_fill_online(app: &mut App, ids: Vec<i64>) {
             state: RowState::Waiting,
             selected: true,
             use_unconfirmed: false,
+            edits: HashMap::new(),
+            cover: None,
         })
         .collect();
-    app.dialogs.push(Dialog::FillOnline(Box::new(FillOnline { token, rows, overwrite: false, add_covers: true })));
+    app.dialogs.push(Dialog::FillOnline(Box::new(FillOnline { token, rows, overwrite: false, add_covers: true, editing: None })));
     fill_next(app, token);
 }
 
@@ -258,30 +283,149 @@ struct Change<'a> {
     new: &'a str,
     sources: String,
     confirmed: bool,
+    /// `new` is the user's own value.
+    edited: bool,
 }
 
-/// What saving would change in one song. Unconfirmed details are only included with `unconfirmed`.
-fn planned_changes(l: &api::TrackLookup, overwrite: bool, unconfirmed: bool) -> Vec<Change<'_>> {
+impl Change<'_> {
+    /// Whether there's something to save: the user may have emptied the field, or put back what
+    /// the song has.
+    fn saves(&self) -> bool {
+        !self.new.is_empty() && self.new != self.old.trim()
+    }
+}
+
+/// What was found that differs from a song's tags, with the user's `edits` in place of what they
+/// changed. Unconfirmed details the user didn't change are only included with `unconfirmed`.
+fn planned_changes<'a>(l: &'a api::TrackLookup, edits: &'a HashMap<usize, String>, overwrite: bool, unconfirmed: bool) -> Vec<Change<'a>> {
     let mut out = Vec::new();
     for (i, (k, _)) in FIELDS.iter().enumerate() {
-        let Some(found) = l.found.field(k).filter(|f| unconfirmed || f.confirmed()) else { continue };
+        let edit = edits.get(&i);
+        let Some(found) = l.found.field(k).filter(|f| unconfirmed || edit.is_some() || f.confirmed()) else { continue };
         let old = info_value(&l.info, k);
         let old_t = old.trim();
         if old_t == found.value || (!old_t.is_empty() && !overwrite) {
             continue;
         }
-        out.push(Change { field: i, old, new: found.value.as_str(), sources: found.sources_text(), confirmed: found.confirmed() });
+        let sources = match edit {
+            Some(_) => format!("Changed by you — found: {}", found.value),
+            None => found.sources_text(),
+        };
+        let new = edit.unwrap_or(&found.value).as_str();
+        out.push(Change { field: i, old, new, sources, confirmed: found.confirmed(), edited: edit.is_some() });
     }
     out
 }
 
-/// The cover saving would add (or swap in, with `overwrite`), and whether it's confirmed.
-fn planned_cover(l: &api::TrackLookup, add_covers: bool, overwrite: bool, unconfirmed: bool) -> Option<(&str, bool)> {
-    if add_covers && l.cover_writable && (overwrite || !l.info.has_cover) {
-        l.found.cover.as_ref().filter(|c| unconfirmed || c.confirmed()).map(|c| (c.value.as_str(), c.confirmed()))
-    } else {
-        None
+/// The user's text for a field as it's saved: years and track numbers the file can't hold
+/// become empty (which leaves the field alone).
+fn clean_edit(field: usize, text: &str) -> String {
+    let text = text.trim();
+    let ok = match FIELDS[field].0 {
+        "year" => text.parse::<u32>().is_ok_and(|y| (1000..=9999).contains(&y)),
+        "track" => text.parse::<u32>().is_ok_and(|n| n > 0),
+        _ => true,
+    };
+    if ok { text.to_string() } else { String::new() }
+}
+
+/// The cover saving would add (or swap in, with `overwrite`).
+struct NewCover<'a> {
+    url: &'a str,
+    confirmed: bool,
+    /// Picked by the user in place of the one found.
+    picked: bool,
+}
+
+fn planned_cover<'a>(l: &'a api::TrackLookup, picked: Option<&'a str>, add_covers: bool, overwrite: bool, unconfirmed: bool) -> Option<NewCover<'a>> {
+    if !add_covers || (l.info.has_cover && !overwrite) {
+        return None;
     }
+    let found = l.found.cover.as_ref().filter(|c| unconfirmed || picked.is_some() || c.confirmed())?;
+    Some(NewCover { url: picked.unwrap_or(&found.value), confirmed: found.confirmed(), picked: picked.is_some() })
+}
+
+/// What the user did to a found detail this frame.
+enum FillAct {
+    /// Changed it (index in FIELDS).
+    Set(usize, String),
+    /// Back to what was found.
+    Reset(usize),
+    PickCover,
+    ResetCover,
+}
+
+/// A found detail: its value, highlighted under the pointer, and a text field once clicked.
+fn change_cell(ui: &mut Ui, row: i64, c: &Change, editing: &mut Option<FillEdit>, color: Color32, act: &mut Option<FillAct>) {
+    let old = c.old.trim();
+    let arrow = |ui: &mut Ui| {
+        if !old.is_empty() {
+            ui.label(RichText::new(format!("{old}  →")).size(12.0).color(color));
+        }
+    };
+    if let Some(e) = editing.as_mut().filter(|e| e.id == row && e.field == c.field) {
+        arrow(ui);
+        let width = ui.available_width().clamp(120.0, 380.0);
+        let field = egui::TextEdit::singleline(&mut e.text).id_salt(("fill-edit", row, c.field)).font(egui::FontId::proportional(12.0)).margin(egui::Margin::symmetric(4, 1));
+        let resp = ui.add(field.desired_width(width).vertical_align(egui::Align::Center));
+        if std::mem::take(&mut e.fresh) {
+            widgets::focus_select_all(ui, &resp, &e.text);
+            return;
+        }
+        if resp.changed() {
+            let digits = match FIELDS[c.field].0 {
+                "year" => 4,
+                "track" => 3,
+                _ => 0,
+            };
+            if digits > 0 {
+                e.text = e.text.chars().filter(char::is_ascii_digit).take(digits).collect();
+            }
+            *act = Some(FillAct::Set(c.field, clean_edit(c.field, &e.text)));
+        }
+        if widgets::escaped(ui, &resp) {
+            // Only the change is given up, the dialog stays open.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            *act = Some(match e.before.take() {
+                Some(v) => FillAct::Set(c.field, v),
+                None => FillAct::Reset(c.field),
+            });
+        }
+        if !resp.has_focus() {
+            *editing = None;
+        }
+        return;
+    }
+    let (text, color) = if c.new.is_empty() {
+        ("left as it is".to_string(), theme::text_3())
+    } else if old.is_empty() {
+        (c.new.to_string(), if c.edited { theme::text() } else { color })
+    } else {
+        (format!("{old}  →  {}", c.new), if c.edited { theme::text() } else { color })
+    };
+    let back = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).selectable(false).sense(egui::Sense::click()));
+    if resp.hovered() {
+        ui.painter().set(back, egui::Shape::rect_filled(resp.rect.expand2(Vec2::new(4.0, 1.0)), 3, theme::hover()));
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text(format!("{}\nClick to change it", c.sources));
+    if resp.clicked() {
+        *editing = Some(FillEdit {
+            id: row,
+            field: c.field,
+            text: c.new.to_string(),
+            before: c.edited.then(|| c.new.to_string()),
+            fresh: true,
+        });
+    }
+    if c.edited && reset_button(ui) {
+        *act = Some(FillAct::Reset(c.field));
+    }
+}
+
+/// "↺" after something the user changed.
+fn reset_button(ui: &mut Ui) -> bool {
+    ui.add(egui::Button::new(RichText::new("↺").size(11.0).color(theme::text_3())).small().frame(false)).on_hover_text("Back to what was found").clicked()
 }
 
 /// "Apple Music" / "Apple Music and Deezer".
@@ -297,15 +441,6 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
     ui.set_width(620.0);
     let n = f.rows.len();
     ui.label(RichText::new(if n == 1 { "Fill tags online".to_string() } else { format!("Fill tags of {n} songs online") }).size(17.0).strong());
-    ui.label(
-        RichText::new(
-            "Each song is recognised by its sound (Shazam), then looked up on MusicBrainz, Apple Music, Deezer and YouTube Music; \
-             songs that aren't recognised are looked up by their file name. Details at least two services agree on are filled in. \
-             Details only one service has are marked ⚠ and only saved for the songs you tick them for.",
-        )
-            .size(11.5)
-            .color(theme::text_3()),
-    );
     ui.add_space(4.0);
     ui.checkbox(&mut f.overwrite, "Also replace details the songs already have");
     let cover_label = if f.overwrite { "Add cover art, replacing the songs' own" } else { "Add cover art to songs that have none" };
@@ -318,16 +453,20 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
             ui.label(RichText::new(format!("Looking up {} of {n}…", done + 1)).color(theme::text_2()));
         });
     }
-    let (overwrite, add_covers) = (f.overwrite, f.add_covers);
+    let (overwrite, add_covers, token) = (f.overwrite, f.add_covers, f.token);
+    let editing = &mut f.editing;
+    let mut editing_shown = false;
     egui::ScrollArea::vertical().max_height(400.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in &mut f.rows {
             let (changes, cover) = match &row.state {
-                RowState::Found(l) => (planned_changes(l, overwrite, true), planned_cover(l, add_covers, overwrite, true)),
+                RowState::Found(l) => (planned_changes(l, &row.edits, overwrite, true), planned_cover(l, row.cover.as_deref(), add_covers, overwrite, true)),
                 _ => (Vec::new(), None),
             };
-            let confirmed_changes = changes.iter().any(|c| c.confirmed) || cover.is_some_and(|c| c.1);
-            let unconfirmed_changes = changes.iter().any(|c| !c.confirmed) || cover.is_some_and(|c| !c.1);
-            let has_changes = confirmed_changes || (unconfirmed_changes && row.use_unconfirmed);
+            let confirmed_changes = changes.iter().any(|c| c.confirmed) || cover.as_ref().is_some_and(|c| c.confirmed);
+            let unconfirmed_changes = changes.iter().any(|c| !c.confirmed) || cover.as_ref().is_some_and(|c| !c.confirmed);
+            let has_changes = changes.iter().any(|c| c.saves() && (c.confirmed || c.edited || row.use_unconfirmed))
+                || cover.as_ref().is_some_and(|c| c.confirmed || c.picked || row.use_unconfirmed);
+            let mut act = None;
             ui.horizontal(|ui| {
                 ui.add_enabled(has_changes, egui::Checkbox::without_text(&mut row.selected));
                 ui.label(RichText::new(&row.name).strong());
@@ -361,11 +500,10 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                     let color = if confirmed { theme::text() } else if dim { theme::text_3() } else { theme::warn() };
                     for c in changes.iter().filter(|c| c.confirmed == confirmed) {
                         ui.label(RichText::new(FIELDS[c.field].1).size(12.0).color(theme::text_3()));
-                        let text = if c.old.trim().is_empty() { c.new.to_string() } else { format!("{}  →  {}", c.old.trim(), c.new) };
-                        ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(&c.sources);
+                        ui.horizontal(|ui| change_cell(ui, row.id, c, editing, color, &mut act));
                         ui.end_row();
                     }
-                    if let Some((url, _)) = cover.filter(|c| c.1 == confirmed) {
+                    if let Some(new) = cover.as_ref().filter(|c| c.confirmed == confirmed) {
                         ui.label(RichText::new("Cover").size(12.0).color(theme::text_3()));
                         ui.horizontal(|ui| {
                             if let Some(old) = &old_cover {
@@ -373,8 +511,18 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                                 widgets::image_or_placeholder(ui, &mut app.images, Some(old.clone()), r, "cover", 3);
                                 ui.label(RichText::new("→").size(12.0).color(color));
                             }
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(url.to_string())), r, "cover", 3);
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::click());
+                            widgets::image_or_placeholder(ui, &mut app.images, Some(ImgKey::Web(new.url.to_string())), r, "cover", 3);
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(r, 3, (2.0, accent), egui::StrokeKind::Inside);
+                            }
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to pick another cover");
+                            if resp.clicked() {
+                                act = Some(FillAct::PickCover);
+                            }
+                            if new.picked && reset_button(ui) {
+                                act = Some(FillAct::ResetCover);
+                            }
                         });
                         ui.end_row();
                     }
@@ -388,15 +536,39 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                     let who = names_text(&l.found.unconfirmed_sources());
                     ui.checkbox(
                         &mut row.use_unconfirmed,
-                        RichText::new(format!("⚠ Also fill what only {who} has (no other service confirms it)")).size(12.0).color(theme::warn()),
-                    )
-                    .on_hover_text("Check that these look right for this song before ticking");
+                        RichText::new(format!("⚠ Also fill what only {who} has")).size(12.0).color(theme::warn()),
+                    );
                     grid(ui, ("fill-row-unconfirmed", row.id), false, !row.use_unconfirmed);
                 });
             }
+            // Looked at after drawing: a click just now may have opened it.
+            editing_shown |= editing.as_ref().is_some_and(|e| e.id == row.id && changes.iter().any(|c| c.field == e.field));
             ui.add_space(4.0);
+            match act {
+                Some(FillAct::Set(field, v)) => {
+                    // The found value typed back in is no change.
+                    if l.found.field(FIELDS[field].0).is_some_and(|found| found.value == v) {
+                        row.edits.remove(&field);
+                    } else {
+                        row.edits.insert(field, v);
+                    }
+                }
+                Some(FillAct::Reset(field)) => {
+                    row.edits.remove(&field);
+                }
+                Some(FillAct::PickCover) => {
+                    let term = |i: usize| row.edits.get(&i).cloned().or(l.found.field(FIELDS[i].0).map(|f| f.value.clone())).unwrap_or_default();
+                    app.dialogs.stack.push(Dialog::cover_picker(term(1), term(0), CoverTarget::Fill { token, id: row.id }));
+                }
+                Some(FillAct::ResetCover) => row.cover = None,
+                None => {}
+            }
         }
     });
+    if !editing_shown {
+        // Its field isn't listed any more ("Also replace…" was unticked).
+        f.editing = None;
+    }
     let items: Vec<TagItem> = f
         .rows
         .iter()
@@ -404,7 +576,7 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
         .filter_map(|r| {
             let RowState::Found(l) = &r.state else { return None };
             let mut edit = TagEdit::default();
-            for c in planned_changes(l, overwrite, r.use_unconfirmed) {
+            for c in planned_changes(l, &r.edits, overwrite, r.use_unconfirmed).into_iter().filter(Change::saves) {
                 let new = c.new;
                 let slot = match FIELDS[c.field].0 {
                     "title" => &mut edit.title,
@@ -417,7 +589,7 @@ fn fill_online(app: &mut App, ui: &mut Ui, f: &mut FillOnline, accent: Color32) 
                 };
                 *slot = Some(new.to_string());
             }
-            let cover_url = planned_cover(l, add_covers, overwrite, r.use_unconfirmed).map(|c| c.0.to_string());
+            let cover_url = planned_cover(l, r.cover.as_deref(), add_covers, overwrite, r.use_unconfirmed).map(|c| c.url.to_string());
             (!edit.is_empty() || cover_url.is_some()).then_some(TagItem { id: r.id, edit, cover_url })
         })
         .collect();
@@ -459,7 +631,7 @@ pub fn open_folder_picker(app: &mut App, ids: Vec<i64>, copy: bool) {
 }
 
 fn load_folder_options(app: &mut App) {
-    app.run(|core| api::folder_options(core), |app, opts| {
+    app.run(api::folder_options, |app, opts| {
         for d in &mut app.dialogs.stack {
             match d {
                 Dialog::Folders { options, .. } | Dialog::Download { options, .. } => *options = Some(opts.clone()),
@@ -471,7 +643,7 @@ fn load_folder_options(app: &mut App) {
 
 pub fn open_download(app: &mut App, item: OnlineItem) {
     if !app.has_ytdlp {
-        app.toasts.error("Downloading needs yt-dlp — see Settings → Tools.");
+        super::install::open(app, Some("Downloading from YouTube needs yt-dlp."));
         return;
     }
     let folder = app.settings.download_folder.clone().or_else(|| app.settings.library_folders.first().cloned()).unwrap_or_default();
@@ -497,6 +669,11 @@ pub fn open_download(app: &mut App, item: OnlineItem) {
 }
 
 pub(super) fn buttons(ui: &mut Ui, confirm: &str, danger: bool, enabled: bool, accent: Color32) -> (bool, bool) {
+    buttons_named(ui, confirm, "Cancel", danger, enabled, accent)
+}
+
+/// `buttons` with another word than "Cancel" ("Not now").
+pub(super) fn buttons_named(ui: &mut Ui, confirm: &str, cancel_label: &str, danger: bool, enabled: bool, accent: Color32) -> (bool, bool) {
     let mut ok = false;
     let mut cancel = false;
     ui.add_space(10.0);
@@ -506,7 +683,7 @@ pub(super) fn buttons(ui: &mut Ui, confirm: &str, danger: bool, enabled: bool, a
             if ui.add_enabled(enabled, egui::Button::new(RichText::new(confirm).color(Color32::WHITE).strong()).fill(fill)).clicked() {
                 ok = true;
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(cancel_label).clicked() {
                 cancel = true;
             }
         });
@@ -610,11 +787,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 ui.checkbox(delete_original, format!("Move the originals to the {} afterwards", actions::trash_name()));
-                ui.label(RichText::new("Recommended, so the same song doesn't show up twice.").size(11.5).color(theme::text_3()));
-                if !app.has_ffmpeg {
-                    ui.colored_label(theme::warn(), "Converting needs ffmpeg — see Settings → Tools.");
-                }
-                let (ok, cancel) = buttons(ui, "Convert", false, app.has_ffmpeg, accent);
+                let (ok, cancel) = buttons(ui, "Convert", false, true, accent);
                 if ok {
                     let (ids, q, del) = (ids.clone(), quality.clone(), *delete_original);
                     app.run(move |core| api::convert_tracks(core, ids, Some(q), del), |app, _| {
@@ -630,7 +803,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.set_width(420.0);
                 let name = app.lib.band(from).map(|b| b.name.clone()).unwrap_or_default();
                 ui.label(RichText::new(format!("Merge “{name}” into…")).size(17.0).strong());
-                ui.label(RichText::new("Its songs show up under the band you pick. Files are not renamed; undo it in Settings.").size(12.0).color(theme::text_3()));
+                ui.label(RichText::new("Files aren't renamed, and you can undo it in Settings.").size(12.0).color(theme::text_3()));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Search bands…").desired_width(400.0));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -707,7 +880,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_space(6.0);
                 field(ui, "File name", name, "", 460.0);
-                ui.label(RichText::new("Pre-filled in your “BAND NAME song name” style.").size(11.5).color(theme::text_3()));
                 let existing = app.lib.tracks().iter().find(|t| norm(&t.title) == norm(&item.title) && norm(&t.band) == norm(&item.artist)).map(|t| t.file_name.clone());
                 if let Some(f) = existing {
                     ui.colored_label(theme::warn(), format!("You may already have this: {f}"));
@@ -715,7 +887,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Save to folder").size(12.0).color(theme::text_2()));
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("dl-folder").selected_text(actions::folder_name(folder)).width(360.0).show_ui(ui, |ui| match options {
+                    egui::ComboBox::from_id_salt("dl-folder").selected_text(crate::library::folder_name(folder)).width(360.0).show_ui(ui, |ui| match options {
                         None => {
                             ui.spinner();
                         }
@@ -739,23 +911,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if folder.is_empty() {
                     ui.colored_label(theme::warn(), "Add a music folder first (Settings → Music folders).");
                 }
-                let needs_ffmpeg = format == "mp3" && !app.has_ffmpeg;
-                if needs_ffmpeg {
-                    ui.colored_label(theme::warn(), "MP3 needs ffmpeg — pick “Original” or install ffmpeg.");
-                }
-                let (ok, cancel) = buttons(ui, "Download", false, !folder.is_empty() && !name.trim().is_empty() && !needs_ffmpeg, accent);
+                let (ok, cancel) = buttons(ui, "Download", false, !folder.is_empty() && !name.trim().is_empty(), accent);
                 if ok {
-                    let req = serde_json::json!({
-                        "videoId": item.video_id, "fileName": name.trim(), "folder": folder, "format": format,
-                        "title": item.title, "artist": item.artist, "album": item.album,
-                        "coverUrl": item.thumbnail_large.clone().or(item.thumbnail.clone()), "embedCover": *embed,
+                    let req = crate::youtube::DownloadRequest {
+                        video_id: item.video_id.clone(),
+                        file_name: name.trim().to_string(),
+                        folder: folder.clone(),
+                        format: format.clone(),
+                        title: item.title.clone(),
+                        artist: item.artist.clone(),
+                        album: item.album.clone(),
+                        cover_url: item.thumbnail_large.clone().or(item.thumbnail.clone()),
+                        embed_cover: *embed,
+                    };
+                    app.run(move |core| api::yt_download(core, req), |app, _| {
+                        app.toasts.info("Downloading in the background…");
                     });
-                    match serde_json::from_value(req) {
-                        Ok(req) => app.run(move |core| api::yt_download(core, req), |app, _| {
-                            app.toasts.info("Downloading in the background…");
-                        }),
-                        Err(e) => app.toasts.error(e.to_string()),
-                    }
                     close = true;
                 }
                 close |= cancel;
@@ -766,11 +937,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::YtExport(d) => close = super::ytdialogs::export(app, ui, d, accent),
             Dialog::SpotifyImport(d) => close = super::ytdialogs::spotify(app, ui, d, accent),
             Dialog::YtAddSongs(d) => close = super::ytdialogs::add_songs_dialog(app, ui, d, accent),
+            Dialog::InstallTools(d) => close = super::install::show(app, ui, d, accent),
             Dialog::Covers { artist, title, query, results, target, busy, focused } => {
                 ui.set_width(560.0);
                 ui.label(RichText::new("Find a picture").size(17.0).strong());
-                ui.label(RichText::new("Search for any band, album or artwork.").size(12.0).color(theme::text_3()));
-                let r = ui.add(egui::TextEdit::singleline(query).desired_width(540.0));
+                let r = ui.add(egui::TextEdit::singleline(query).hint_text("Band, album or artwork").desired_width(540.0));
                 if !*focused {
                     *focused = true;
                     r.request_focus();
@@ -818,6 +989,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                             }
                                         });
                                     }
+                                    CoverTarget::Fill { token, id } => {
+                                        if let Some(row) = fill_dialog(app, *token).and_then(|f| f.rows.iter_mut().find(|r| r.id == *id)) {
+                                            row.cover = Some(url);
+                                        }
+                                    }
                                 }
                                 close = true;
                             }
@@ -830,7 +1006,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
     });
-    if modal.should_close() && !matches!(dlg, Dialog::Tags(ref e) if e.saving) {
+    // A click beside the dialog mustn't throw away details the user typed in.
+    let edited = matches!(dlg, Dialog::FillOnline(ref f) if f.rows.iter().any(|r| !r.edits.is_empty() || r.cover.is_some()));
+    let missed = edited && modal.backdrop_response.clicked();
+    if !missed && modal.should_close() && !matches!(dlg, Dialog::Tags(ref e) if e.saving) {
         close = true;
     }
     if !close {
@@ -871,16 +1050,6 @@ fn merge_confirm(app: &mut App, ui: &mut Ui, from: &mut String, into: &mut Strin
     ui.painter().text(mid, egui::Align2::CENTER_CENTER, "→", egui::FontId::proportional(26.0), accent);
     ui.add_space(8.0);
 
-    let total = f.tracks.len() + t.tracks.len();
-    ui.label(format!(
-        "“{}” goes into “{}”. From now on its {} show up under {}, {} in all, and “{}” leaves the band list.",
-        f.name,
-        t.name,
-        plural(f.tracks.len(), "song"),
-        t.name,
-        plural(total, "song"),
-        f.name
-    ));
     let following = lib.snap.aliases.iter().filter(|a| crate::naming::band_key(&a.target_name) == f.key).count();
     if following > 0 {
         let names = if following == 1 { "The name already merged into it goes".to_string() } else { format!("The {following} names already merged into it go") };
@@ -888,7 +1057,7 @@ fn merge_confirm(app: &mut App, ui: &mut Ui, from: &mut String, into: &mut Strin
     }
     ui.add_space(2.0);
     ui.label(
-        RichText::new("Files aren't renamed or moved, and plays and ratings stay with the songs. You can undo it in Settings → Merged bands.")
+        RichText::new("Files aren't renamed, and you can undo it in Settings.")
             .size(12.0)
             .color(theme::text_3()),
     );
@@ -897,7 +1066,7 @@ fn merge_confirm(app: &mut App, ui: &mut Ui, from: &mut String, into: &mut Strin
     let (mut ok, mut cancel, mut swap) = (false, false, false);
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        swap = ui.button("⇄  Other way round").on_hover_text(format!("Merge “{}” into “{}” instead", t.name, f.name)).clicked();
+        swap = ui.button("⇄  Other way round").clicked();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = RichText::new(format!("Merge into {}", short(&t.name))).color(Color32::WHITE).strong();
             ok = ui.add(egui::Button::new(label).fill(accent)).clicked();
@@ -935,9 +1104,6 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
         }
         return close;
     };
-    let writable = files.iter().all(|f| f.writable);
-    let cover_ok = files.iter().all(|f| f.cover_writable);
-    ui.label(RichText::new("Only the fields you change are written. Everything else stays as it is.").size(11.5).color(theme::text_3()));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         // Cover
@@ -957,24 +1123,20 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
             if !status.is_empty() {
                 ui.label(RichText::new(status).size(11.0).color(theme::warn()));
             }
-            if !cover_ok {
-                ui.label(RichText::new("Cover art can be changed after converting to MP3.").size(11.0).color(theme::text_3()));
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.small_button("Change…").on_hover_text("Choose cover art").clicked() {
-                        if let Some(p) = api::pick_file(Some("Choose cover art".into()), true) {
-                            ed.cover = p;
-                        }
+            ui.horizontal(|ui| {
+                if ui.small_button("Change…").clicked() {
+                    if let Some(p) = api::pick_file(Some("Choose cover art".into()), true) {
+                        ed.cover = p;
                     }
-                    if ui.small_button("Find online").on_hover_text("Suggest pictures for this song or artist").clicked() {
-                        let (artist, title) = search_terms(&ed.values, files);
-                        let title = if n == 1 { title } else { String::new() };
-                        app.dialogs.stack.push(Dialog::cover_picker(artist, title, CoverTarget::Tags));
-                    }
-                });
-                if ui.small_button("Remove cover").clicked() {
-                    ed.cover = "remove".into();
                 }
+                if ui.small_button("Find online").clicked() {
+                    let (artist, title) = search_terms(&ed.values, files);
+                    let title = if n == 1 { title } else { String::new() };
+                    app.dialogs.stack.push(Dialog::cover_picker(artist, title, CoverTarget::Tags));
+                }
+            });
+            if ui.small_button("Remove cover").clicked() {
+                ed.cover = "remove".into();
             }
             let _ = resp;
         });
@@ -994,7 +1156,7 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
                         }
                     }
                     let hint = if ed.original[i].is_none() { "Different in each file — leave empty to keep" } else { "" };
-                    ui.add_enabled(writable, egui::TextEdit::singleline(&mut ed.values[i]).hint_text(hint).desired_width(300.0));
+                    ui.add(egui::TextEdit::singleline(&mut ed.values[i]).hint_text(hint).desired_width(300.0));
                     ui.end_row();
                 }
             });
@@ -1009,13 +1171,13 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
             ui.label(RichText::new(format!(".{}", f.ext)).color(theme::text_3()));
         });
         ui.horizontal(|ui| {
-            if ui.small_button("Fill from file name").on_hover_text("Use the band and song name from the file name").clicked() {
+            if ui.small_button("Fill from file name").clicked() {
                 if let Some(b) = &f.name_band {
                     ed.values[1] = b.clone();
                 }
                 ed.values[0] = f.name_title.clone();
             }
-            if ui.small_button("Name file from tags").on_hover_text("Build the file name from artist + title").clicked() {
+            if ui.small_button("Name file from tags").clicked() {
                 let (a, t) = (ed.values[1].trim(), ed.values[0].trim());
                 ed.file_name = match app.settings.name_style.as_str() {
                     "band_dash_title" if !a.is_empty() => format!("{a} - {t}"),
@@ -1024,14 +1186,10 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
                     _ => t.to_string(),
                 };
             }
-            let hint = "Recognise the song by its sound (Shazam), then look up title, artist, album, year, track and genre on \
-                        MusicBrainz, Apple Music, Deezer and YouTube Music. If it isn't recognised, it's looked up by the title and \
-                        artist above (or the file name). Details at least two services agree on are filled in; ones only a \
-                        single service has are shown for you to fill in or ignore. Nothing is saved until you press Save.";
-            if ui.add_enabled(writable && !ed.online_busy, egui::Button::new("Fill from online").small()).on_hover_text(hint).clicked() {
+            if ui.add_enabled(!ed.online_busy, egui::Button::new("Fill from online").small()).clicked() {
                 let (artist, title) = search_terms(&ed.values, files);
                 let id = f.id;
-                let want_cover = cover_ok && ed.cover == "keep" && !f.info.has_cover;
+                let want_cover = ed.cover == "keep" && !f.info.has_cover;
                 ed.online_busy = true;
                 ed.online_note = None;
                 app.run(move |core| api::lookup_tags(core, id, artist, title), move |app, found| apply_online(app, found, want_cover));
@@ -1064,17 +1222,10 @@ fn tag_editor(app: &mut App, ui: &mut Ui, ed: &mut TagEditor, accent: Color32) -
     } else {
         ui.checkbox(&mut ed.fill_from_names, "Set artist & title from each file name");
         ui.checkbox(&mut ed.rename_from_tags, "Rename files to match their tags");
-        if ui
-            .add_enabled(writable, egui::Button::new("Fill from online…").small())
-            .on_hover_text("Look each song up online and review what would change before saving")
-            .clicked()
-        {
+        if ui.small_button("Fill from online…").clicked() {
             app.actions.push(Action::FillOnline(ed.ids.clone()));
             close = true;
         }
-    }
-    if !writable {
-        ui.colored_label(theme::warn(), "Some of these files can't be edited (their format needs ffmpeg).");
     }
     let (ok, cancel) = buttons(ui, if ed.saving { "Saving…" } else { "Save" }, false, !ed.saving, accent);
     if ok {
@@ -1151,9 +1302,9 @@ fn search_terms(values: &[String], files: &[TagsOut]) -> (String, String) {
 /// Whether a lookup went by the song's sound or by its name.
 fn heard_text(found: &OnlineTags) -> String {
     match (&found.heard, &found.listen_error) {
-        (Some(h), _) => format!("Recognised by its sound as {} — {}.", h.artist, h.title),
-        (None, Some(e)) => format!("Couldn't recognise it by its sound ({e}), so looked up by its name."),
-        (None, None) => "Not recognised by its sound, so looked up by its name.".into(),
+        (Some(h), _) => format!("Recognised as {} — {}.", h.artist, h.title),
+        (None, Some(e)) => format!("Couldn't recognise it by sound ({e}), looked up by name."),
+        (None, None) => "Looked up by name.".into(),
     }
 }
 
@@ -1187,7 +1338,7 @@ fn apply_online(app: &mut App, found: OnlineTags, want_cover: bool) {
     } else {
         let names: Vec<&str> = found.matched.iter().map(|s| s.name()).collect();
         let what = if filled == 0 { "Everything already matches".to_string() } else { format!("Filled in {}", plural(filled, "field")) };
-        (format!("{heard} {what} — found on {}. Check it, then Save.", names.join(", ")), true)
+        (format!("{heard} {what} ({}).", names.join(", ")), true)
     });
     match found.cover.filter(|_| want_cover) {
         Some(c) if c.confirmed() => fetch_cover_into_editor(app, c.value),
@@ -1211,7 +1362,7 @@ fn fetch_cover_into_editor(app: &mut App, url: String) {
 fn unconfirmed_box(app: &mut App, ui: &mut Ui, fields: &[(usize, String, String)], cover: Option<&str>) -> Option<bool> {
     let mut choice = None;
     egui::Frame::new().stroke(egui::Stroke::new(1.0, theme::warn())).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-        ui.label(RichText::new("⚠ Only one service has these, so nobody confirms them. Do they fit this song?").size(12.0).color(theme::warn()));
+        ui.label(RichText::new("⚠ Only one service has these. Do they fit this song?").size(12.0).color(theme::warn()));
         egui::Grid::new("tag-unconfirmed").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
             for (i, value, sources) in fields {
                 ui.label(RichText::new(FIELDS[*i].1).size(12.0).color(theme::text_3()));
@@ -1257,7 +1408,7 @@ fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: C
                 ui.label(RichText::new(a).color(theme::text_3()));
             }
             widgets::stars(ui, t.stats.rating, 14.0, false);
-            ui.label(RichText::new(format!("Rating {:.1}{}", t.stats.rating, if t.stats.manual_rating.is_some() { " (set by you, tuned by listening)" } else { " (learned)" })).size(11.5).color(theme::text_3()));
+            ui.label(RichText::new(format!("Rating {:.1}{}", t.stats.rating, if t.stats.manual_rating.is_some() { " (set by you)" } else { " (learned)" })).size(11.5).color(theme::text_3()));
         });
     });
     ui.add_space(8.0);
@@ -1288,7 +1439,7 @@ fn info(app: &mut App, ui: &mut Ui, id: i64, d: Option<&TrackDetails>, accent: C
     ui.add_space(8.0);
     ui.label(RichText::new("Recent plays").strong());
     if d.plays.is_empty() {
-        ui.label(RichText::new("No plays yet. Listen to at least 80% of the song and it counts as a play.").color(theme::text_3()));
+        ui.label(RichText::new("No plays yet.").color(theme::text_3()));
     }
     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
         for p in &d.plays {

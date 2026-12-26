@@ -4,13 +4,10 @@
 use crate::app_state::Core;
 use crate::jobs::JobHandle;
 use crate::library::{self, file_stem};
-use crate::{db, naming, settings, tags, tools, util};
+use crate::{convert, covers, db, naming, tags, util};
 use anyhow::{bail, Context, Result};
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -63,26 +60,21 @@ pub fn rename_track(core: &Core, id: i64, new_stem: &str) -> Result<String> {
     Ok(util::path_str(&new))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct TagWriteRequest {
     pub ids: Vec<i64>,
-    #[serde(default)]
     pub edit: tags::TagEdit,
     /// "keep" (default), "remove", or a path to an image file.
     pub cover: Option<String>,
     /// Set artist + title from each file name ("ALESTORM drink" → artist ALESTORM, title drink).
-    #[serde(default)]
     pub fill_from_names: bool,
     /// Rename files from their (new) artist + title using the naming style.
-    #[serde(default)]
     pub rename_from_tags: bool,
     /// Rename a single file to this name (without extension).
     pub new_file_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct BatchResult {
     pub done: usize,
     pub renamed: usize,
@@ -90,7 +82,6 @@ pub struct BatchResult {
 }
 
 pub fn write_tags_batch(core: &Core, req: &TagWriteRequest, job: Option<&JobHandle>) -> Result<BatchResult> {
-    let ffmpeg = core.tools.read().ffmpeg.clone();
     let style = core.settings.read().name_style.clone();
     let cover = match req.cover.as_deref() {
         None | Some("") | Some("keep") => tags::CoverEdit::Keep,
@@ -125,7 +116,7 @@ pub fn write_tags_batch(core: &Core, req: &TagWriteRequest, job: Option<&JobHand
             }
             edit.title = Some(parsed.title);
         }
-        if let Err(e) = tags::write_tags(&path, &edit, &cover, ffmpeg.as_deref()) {
+        if let Err(e) = tags::write_tags(&path, &edit, &cover) {
             result.errors.push(format!("{}: {e:#}", track.file_name));
             continue;
         }
@@ -173,7 +164,6 @@ pub struct TagItem {
 
 /// Writes different tags to each song (e.g. details looked up online).
 pub fn write_tags_each(core: &Core, items: &[TagItem], job: Option<&JobHandle>) -> Result<BatchResult> {
-    let ffmpeg = core.tools.read().ffmpeg.clone();
     let mut result = BatchResult::default();
     let total = items.len().max(1);
     for (n, item) in items.iter().enumerate() {
@@ -203,7 +193,7 @@ pub fn write_tags_each(core: &Core, items: &[TagItem], job: Option<&JobHandle>) 
         };
         let _g = core.scan_lock.lock();
         let path = PathBuf::from(&track.path);
-        if let Err(e) = tags::write_tags(&path, &item.edit, &cover, ffmpeg.as_deref()) {
+        if let Err(e) = tags::write_tags(&path, &item.edit, &cover) {
             result.errors.push(format!("{}: {e:#}", track.file_name));
             continue;
         }
@@ -234,9 +224,12 @@ pub fn move_tracks(core: &Core, ids: &[i64], dest: &Path, copy: bool) -> Result<
                 std::fs::copy(&src, &target).map(|_| ())
             } else {
                 std::fs::rename(&src, &target).or_else(|_| {
-                    // Different drive: copy, then remove the original.
+                    // Different drive: copy, then remove the original. If the original can't go
+                    // (it's in use), the copy goes again, so the song isn't there twice.
                     std::fs::copy(&src, &target)?;
-                    std::fs::remove_file(&src)
+                    std::fs::remove_file(&src).inspect_err(|_| {
+                        let _ = std::fs::remove_file(&target);
+                    })
                 })
             };
             match outcome {
@@ -289,70 +282,19 @@ pub fn delete_tracks(core: &Core, ids: &[i64]) -> Result<BatchResult> {
     Ok(result)
 }
 
-/// Runs ffmpeg, reporting progress from its `-progress` output. Returns stderr on failure.
-fn run_ffmpeg_with_progress(
-    ffmpeg: &Path,
-    args: &[std::ffi::OsString],
-    duration: f64,
-    job: &JobHandle,
-    mut on_progress: impl FnMut(f64),
-) -> Result<()> {
-    let mut child = tools::command(ffmpeg)
-        .args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"])
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("couldn't start ffmpeg")?;
-    let stderr = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if job.cancelled() {
-                let _ = child.kill();
-                break;
-            }
-            if let Some(us) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
-                if let Ok(us) = us.trim().parse::<f64>() {
-                    if duration > 0.0 {
-                        on_progress((us / 1_000_000.0 / duration).clamp(0.0, 1.0));
-                    }
-                }
-            }
-        }
-    }
-    let status = child.wait()?;
-    let err = err_thread.join().unwrap_or_default();
-    if job.cancelled() {
-        bail!("cancelled");
-    }
-    if !status.success() {
-        bail!("{}", err.lines().last().unwrap_or("ffmpeg failed").trim());
-    }
-    Ok(())
-}
-
 pub fn convert_to_mp3(core: &Arc<Core>, ids: &[i64], quality: &str, delete_original: bool, job: &JobHandle) -> Result<BatchResult> {
-    let ffmpeg = core.tools.read().require_ffmpeg()?.to_path_buf();
-    let quality_args = settings::mp3_quality_args(quality);
     let snap = core.snapshot();
-    let items: Vec<(i64, PathBuf, f64)> = ids
+    let items: Vec<(i64, PathBuf)> = ids
         .iter()
         .filter_map(|id| snap.index.get(id).map(|&i| &snap.tracks[i]))
         .filter(|t| t.ext != "mp3")
-        .map(|t| (t.id, PathBuf::from(&t.path), t.duration))
+        .map(|t| (t.id, PathBuf::from(&t.path)))
         .collect();
     drop(snap);
     let mut result = BatchResult::default();
     let mut converted: Vec<(i64, PathBuf, bool)> = Vec::new();
     let total = items.len().max(1) as f64;
-    for (n, (id, src, duration)) in items.iter().enumerate() {
+    for (n, (id, src)) in items.iter().enumerate() {
         if job.cancelled() {
             break;
         }
@@ -362,42 +304,41 @@ pub fn convert_to_mp3(core: &Arc<Core>, ids: &[i64], quality: &str, delete_origi
         let dir = src.parent().context("bad path")?.to_path_buf();
         let stem = file_stem(&name).to_string();
         let part = dir.join(format!("{stem}.playr-tmp.mp3"));
-        let mut args: Vec<std::ffi::OsString> = vec!["-i".into(), src.clone().into_os_string()];
-        for a in ["-map", "0:a:0", "-vn", "-c:a", "libmp3lame"] {
-            args.push(a.into());
-        }
-        args.extend(quality_args.iter().map(Into::into));
-        for a in ["-map_metadata", "0", "-id3v2_version", "3", "-f", "mp3"] {
-            args.push(a.into());
-        }
-        args.push(part.clone().into_os_string());
         let permit = core.heavy.acquire();
-        let run = run_ffmpeg_with_progress(&ffmpeg, &args, *duration, job, |f| {
-            core.jobs.progress(job, base + f / total, format!("{name} ({}/{}) – {}%", n + 1, items.len(), (f * 100.0) as u32));
+        let run = util::guarded(|| {
+            convert::to_mp3(src, &part, quality, |f| {
+                core.jobs.progress(job, base + f / total, format!("{name} ({}/{}) – {}%", n + 1, items.len(), (f * 100.0) as u32));
+                !job.cancelled()
+            })
         });
         drop(permit);
-        if let Err(e) = run {
-            let _ = std::fs::remove_file(&part);
-            if job.cancelled() {
-                break;
+        let whole = match run {
+            Ok(whole) => whole,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                if job.cancelled() {
+                    break;
+                }
+                result.errors.push(format!("{name}: {e:#}"));
+                continue;
             }
-            result.errors.push(format!("{name}: {e:#}"));
-            continue;
+        };
+        if !whole {
+            result.errors.push(format!("{name}: it's damaged, so only its start was converted. The original is kept"));
         }
-        // Carry over the cover art (or a frame of the video).
-        let cover = tags::read_cover(src)
-            .map(|(d, _)| d)
-            .or_else(|| tags::extract_frame(&ffmpeg, src))
-            .and_then(|d| tags::to_cover_jpeg(&d, 1000, false).ok());
-        if let Some(c) = cover {
-            let _ = tags::write_tags(&part, &tags::TagEdit::default(), &tags::CoverEdit::Set(c), None);
+        // Carry over the tags and the cover art (or a frame of the video).
+        let cover = covers::embedded_or_frame(src).and_then(|d| tags::to_cover_jpeg(&d, 1000, false).ok());
+        if let Err(e) = tags::copy_to_mp3(src, &part, cover) {
+            result.errors.push(format!("{name}: converted, but without its tags ({e:#})"));
         }
         let target = util::unique_path(&dir, &stem, "mp3");
         if let Err(e) = std::fs::rename(&part, &target) {
             result.errors.push(format!("{name}: {e}"));
             continue;
         }
-        let deleted = delete_original && trash::delete(src).is_ok();
+        let deleted = delete_original
+            && whole
+            && trash::delete(src).inspect_err(|e| result.errors.push(format!("{name}: converted, but the original couldn't be removed ({e})"))).is_ok();
         converted.push((*id, target, deleted));
         result.done += 1;
     }
@@ -416,4 +357,41 @@ pub fn convert_to_mp3(core: &Arc<Core>, ids: &[i64], quality: &str, delete_origi
     }
     library::refresh(core)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything Playr does to files, on a folder of copies (PLAYR_MEDIA, which it changes!):
+    /// `PLAYR_DATA_DIR=<empty scratch dir> cargo test live_files -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_files() {
+        assert!(std::env::var_os("PLAYR_DATA_DIR").is_some(), "use a scratch profile");
+        let core = Core::init().unwrap();
+        core.settings.write().library_folders = vec![std::env::var("PLAYR_MEDIA").unwrap()];
+        library::reconcile(&core).unwrap();
+        library::enrich(&core).unwrap();
+        let tracks = core.snapshot().tracks.clone();
+        let ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+        for t in &tracks {
+            let wave = crate::extras::waveform(&core, t.id).map(|w| w.len());
+            println!("{:<16} {:7.2} s, waveform {wave:?}, cover {:?}", t.file_name, t.duration, covers::track_cover(&core, t.id, true).map(|c| c.len()));
+        }
+        let edit = tags::TagEdit { album: Some("Together".into()), ..Default::default() };
+        let r = write_tags_batch(&core, &TagWriteRequest { ids: ids.clone(), edit, cover: None, fill_from_names: false, rename_from_tags: false, new_file_name: None }, None).unwrap();
+        println!("tags: {} of {}, {:?}", r.done, ids.len(), r.errors);
+        let job = core.jobs.start("convert");
+        let r = convert_to_mp3(&core, &ids, "v0", false, &job).unwrap();
+        println!("converted: {}, {:?}; last: {}", r.done, r.errors, core.jobs.list()[0].message);
+        for t in core.snapshot().tracks.iter().filter(|t| t.ext == "mp3") {
+            let info = tags::read_info(Path::new(&t.path));
+            println!("{:<20} {:7.2} s {:?} {:?} {:?} cover {}", t.file_name, info.duration, info.title, info.album, info.bitrate, info.has_cover);
+        }
+        // Stopping one half-way leaves nothing behind.
+        let job = core.jobs.start("stopped");
+        core.jobs.cancel(job.id);
+        assert_eq!(convert_to_mp3(&core, &ids, "v0", true, &job).unwrap().done, 0);
+    }
 }

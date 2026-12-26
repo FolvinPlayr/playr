@@ -4,7 +4,7 @@ version = "2.0.0"
 description = "Playr - a lightweight music player built around band-named music folders"
 authors = ["folvinboi"]
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [dependencies]
 # Interface (native, no web view)
@@ -15,7 +15,17 @@ raw-window-handle = "0.6"
 opener = { version = "0.9", features = ["reveal"] }
 # Audio
 cpal = "0.18"
-symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "alac", "adpcm", "mkv"] }
+symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "alac", "adpcm", "mkv", "aiff"] }
+# What Symphonia can't play: Opus, HE-AAC, WMA, APE, WavPack, AC-3, DTS, live streams
+karbon-audio = { version = "=0.3.6", default-features = false, features = ["wma", "dts", "aac-ps34"] }
+# Pictures out of video files (one keyframe), to use as covers
+rusty_vp9 = "0.4"
+rust_h264 = "0.6"
+rust_h265 = "0.5"
+heifer-av1-dec = "1.9"
+# Making MP3s, and Ogg files for YouTube's Opus sound
+mp3lame-encoder = "0.3"
+ogg = "0.9"
 rubato = "5"
 rustfft = "6"
 # Recognising songs by their sound (fingerprint encoding)
@@ -29,6 +39,11 @@ lofty = "0.25"
 notify-debouncer-full = "0.8"
 walkdir = "2"
 ureq = { version = "3", features = ["json"] }
+url = "2"
+# Radio stations that send their sound encrypted (HLS)
+aes = "0.8"
+# Unpacking Deno's zip when Playr installs it (already in use through lofty, png and ureq)
+flate2 = "1"
 # Linking a YouTube account (OAuth with PKCE) for playlist import/export
 sha2 = "0.10"
 # Signing YouTube Music requests with the browser's sign-in (SAPISIDHASH)
@@ -51,7 +66,15 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
-panic = "abort"
+# Unwinding, so that a file a decoder trips over is skipped instead of ending Playr.
+panic = "unwind"
+
+# These decode one picture per video, for its cover: small is better than fast.
+[profile.release.package]
+heifer-av1-dec = { opt-level = "s" }
+rust_h264 = { opt-level = "s" }
+rust_h265 = { opt-level = "s" }
+rusty_vp9 = { opt-level = "s" }
 
 # Decoding and resampling are hot loops; keep them fast even in debug builds.
 [profile.dev.package."*"]

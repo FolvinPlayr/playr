@@ -279,7 +279,7 @@ fn run(app: &mut App, ctx: &egui::Context, id: &str) {
                 _ => 1.0,
             };
             let nz = (nz * 100.0).round() / 100.0;
-            app.update_settings(serde_json::json!({ "uiZoom": nz }));
+            app.update_settings(move |s| s.ui_zoom = nz as f64);
         }
         _ => {}
     }

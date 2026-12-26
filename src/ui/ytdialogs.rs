@@ -158,11 +158,6 @@ pub fn import(app: &mut App, ui: &mut Ui, d: &mut Import, accent: Color32) -> bo
     let mut close = false;
     ui.set_width(560.0);
     ui.label(RichText::new("Import from YouTube").size(17.0).strong());
-    ui.label(
-        RichText::new("Its songs stream, and the ones you already have play from your own files. Download any of them, or all, whenever you like.")
-            .size(11.5)
-            .color(theme::text_3()),
-    );
     ui.add_space(8.0);
     ui.label(RichText::new("Playlist link (YouTube or YouTube Music)").size(12.0).color(theme::text_2()));
     let busy = d.busy.is_some();
@@ -178,10 +173,8 @@ pub fn import(app: &mut App, ui: &mut Ui, d: &mut Import, accent: Color32) -> bo
             .add_enabled(!busy && !d.link.trim().is_empty(), egui::Button::new(RichText::new("Import").color(Color32::WHITE)).fill(accent))
             .clicked();
     });
-    ui.label(RichText::new("Spotify links work as well… kind of.").size(11.5).color(theme::text_3())).on_hover_text(
-        "Playr reads the song list from Spotify's public page and finds each song on YouTube Music; nothing plays from Spotify. \
-         Public playlists only, and only their first 100 songs.",
-    );
+    ui.label(RichText::new("Spotify links work as well… kind of.").size(11.5).color(theme::text_3()))
+        .on_hover_text("Public playlists only, first 100 songs. They play from YouTube Music.");
     if go && !busy && !d.link.trim().is_empty() {
         if spotify::is_link(&d.link) {
             close |= start_spotify(app, d);
@@ -205,7 +198,7 @@ pub fn import(app: &mut App, ui: &mut Ui, d: &mut Import, accent: Color32) -> bo
         let find = ui
             .horizontal(|ui| {
                 ui.label(RichText::new("No link?").size(12.0).color(theme::text_3()));
-                ui.small_button("🔍  Search for playlists").on_hover_text("Opens the Playlists tab of the search bar").clicked()
+                ui.small_button("🔍  Search for playlists").clicked()
             })
             .inner;
         if find {
@@ -241,7 +234,7 @@ pub fn import(app: &mut App, ui: &mut Ui, d: &mut Import, accent: Color32) -> bo
         }
         (Some(st), _) if !st.linked && !signed_in => {
             ui.label(
-                RichText::new("Choose the browser you're signed in to YouTube with to pick from your own playlists here — private ones and your Liked music too.")
+                RichText::new("Sign in to pick from your own playlists and Liked music.")
                     .size(12.0)
                     .color(theme::text_3()),
             );
@@ -337,7 +330,7 @@ pub struct DownloadMany {
 
 pub fn open_download(app: &mut App, label: String, items: Vec<OnlineItem>) {
     if !app.has_ytdlp {
-        app.toasts.error("Downloading needs yt-dlp — see Settings → Tools.");
+        super::install::open(app, Some("Downloading from YouTube needs yt-dlp."));
         return;
     }
     let total = items.len();
@@ -384,7 +377,7 @@ pub fn download(app: &mut App, ui: &mut Ui, d: &mut DownloadMany, accent: Color3
     ui.add_space(6.0);
     ui.label(RichText::new("Save to folder").size(12.0).color(theme::text_2()));
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("dlmany-folder").selected_text(actions::folder_name(&d.folder)).width(360.0).show_ui(ui, |ui| match &d.options {
+        egui::ComboBox::from_id_salt("dlmany-folder").selected_text(crate::library::folder_name(&d.folder)).width(360.0).show_ui(ui, |ui| match &d.options {
             None => {
                 ui.spinner();
             }
@@ -409,20 +402,11 @@ pub fn download(app: &mut App, ui: &mut Ui, d: &mut DownloadMany, accent: Color3
         ui.selectable_value(&mut d.format, "original".to_string(), "Original quality (no re-encode)");
     });
     ui.checkbox(&mut d.embed, "Embed cover art");
-    ui.label(
-        RichText::new("Songs download one at a time with a short pause between them, so YouTube doesn't get suspicious. Keep listening meanwhile — the progress is under Downloads.")
-            .size(11.5)
-            .color(theme::text_3()),
-    );
     if d.folder.is_empty() {
         ui.colored_label(theme::warn(), "Add a music folder first (Settings → Music folders).");
     }
-    let needs_ffmpeg = d.format == "mp3" && !app.has_ffmpeg;
-    if needs_ffmpeg {
-        ui.colored_label(theme::warn(), "MP3 needs ffmpeg — pick “Original” or install ffmpeg.");
-    }
     let sub_ok = !d.sub || !crate::util::sanitize_file_name(&d.sub_name).is_empty();
-    let (ok, cancel) = buttons(ui, &format!("Download {}", plural(n, "song")), false, !d.folder.is_empty() && !needs_ffmpeg && sub_ok, accent);
+    let (ok, cancel) = buttons(ui, &format!("Download {}", plural(n, "song")), false, !d.folder.is_empty() && sub_ok, accent);
     if ok {
         let folder = if d.sub {
             crate::util::path_str(&std::path::Path::new(&d.folder).join(crate::util::sanitize_file_name(&d.sub_name)))
@@ -552,6 +536,11 @@ impl MatchRow {
         MatchRow { name, state: MatchState::Waiting, include: false, choice: 0 }
     }
 
+    /// Something was found, but maybe not the same song (marked ⚠).
+    fn unsure(&self) -> bool {
+        matches!(&self.state, MatchState::Found(c, how) if !c.is_empty() && !matches!(how, Confidence::Known | Confidence::Good))
+    }
+
     /// The search came back: songs found for sure are ticked.
     fn found(&mut self, r: Result<(Vec<SearchResult>, Confidence), String>) {
         self.state = match r {
@@ -576,15 +565,15 @@ fn candidate_text(r: &SearchResult) -> String {
     s
 }
 
-/// "Finding song 3 of 50…" while searching, then how to go through the list.
-fn match_progress(ui: &mut Ui, done: usize, n: usize, then: &str) {
+/// "Finding song 3 of 50…" while searching, then a reminder if some need checking.
+fn match_progress(ui: &mut Ui, done: usize, n: usize, unsure: bool) {
     if done < n {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new(format!("Finding song {} of {n} on YouTube Music…", done + 1)).color(theme::text_2()));
         });
-    } else {
-        ui.label(RichText::new(then).size(11.5).color(theme::text_3()));
+    } else if unsure {
+        ui.label(RichText::new("Check the songs marked ⚠").size(11.5).color(theme::text_3()));
     }
 }
 
@@ -643,7 +632,7 @@ pub fn export(app: &mut App, ui: &mut Ui, d: &mut Export, accent: Color32) -> bo
             return ui.button("Cancel").clicked();
         }
         Some(false) => {
-            ui.label("Exporting uses your YouTube sign-in: choose the browser you're signed in to YouTube with, and Playr creates the playlist on that account.");
+            ui.label("Exporting needs a YouTube sign-in.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(RichText::new("Set up in Settings").color(Color32::WHITE)).fill(accent)).clicked() {
@@ -663,7 +652,7 @@ pub fn export(app: &mut App, ui: &mut Ui, d: &mut Export, accent: Color32) -> bo
         return ui.button("Cancel").clicked();
     };
     if rows.is_empty() {
-        ui.label("Every song in this playlist is on YouTube already (or you chose to leave it out).");
+        ui.label("Every song is on YouTube already, or was left out.");
         if let Some((yt, _)) = &d.existing {
             if ui.button("📋  Copy link").clicked() {
                 actions::copy_link(app, ui, crate::ytplaylists::playlist_url(yt));
@@ -689,7 +678,7 @@ pub fn export(app: &mut App, ui: &mut Ui, d: &mut Export, accent: Color32) -> bo
     ui.add_space(4.0);
     let n = rows.len();
     let done = rows.iter().filter(|r| r.m.done()).count();
-    match_progress(ui, done, n, "Tick the songs to add, and check the ones marked ⚠ — the list shows what was found on YouTube Music.");
+    match_progress(ui, done, n, rows.iter().any(|r| r.m.unsure()));
     egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in rows.iter_mut() {
             match_row(ui, ("export-pick", row.track_id), &mut row.m);
@@ -698,12 +687,10 @@ pub fn export(app: &mut App, ui: &mut Ui, d: &mut Export, accent: Color32) -> bo
     let picked = rows.iter().filter(|r| r.m.include).count();
     ui.add_space(4.0);
     let note = if d.api {
-        "Adding uses your Google project's daily YouTube quota: about 200 songs a day; if it runs out, the rest go up tomorrow. \
-         Songs you leave unticked aren't asked about again. After this the playlist stays in sync: songs added to the folder go up \
-         by themselves when they're found for sure, and songs gone from it come off."
+        "The playlist stays in sync with the folder. Unticked songs aren't asked about again. \
+         YouTube allows about 200 songs a day; the rest go up tomorrow."
     } else {
-        "Songs you leave unticked aren't asked about again. After this the playlist stays in sync: songs added to the folder go up \
-         by themselves when they're found for sure, and songs gone from it come off."
+        "The playlist stays in sync with the folder. Unticked songs aren't asked about again."
     };
     ui.label(RichText::new(note).size(11.5).color(theme::text_3()));
     let ready = done == n && picked > 0 && (d.existing.is_some() || !d.name.trim().is_empty());
@@ -722,7 +709,7 @@ pub fn export(app: &mut App, ui: &mut Ui, d: &mut Export, accent: Color32) -> bo
             .collect();
         let (playlist, name, privacy) = (d.playlist, d.name.trim().to_string(), d.privacy.clone());
         app.run(move |core| api::yt_export(core, playlist, name, privacy, picks), |app, _| {
-            app.toasts.info("Adding the songs on YouTube in the background — the progress is under Downloads");
+            app.toasts.info("Adding the songs on YouTube…");
         });
         return true;
     }
@@ -832,16 +819,16 @@ pub fn spotify(app: &mut App, ui: &mut Ui, d: &mut SpotifyImport, accent: Color3
     }
     let n = rows.len();
     let intro = match &d.target {
-        SpotifyTarget::New(_) => format!("{}. Each one is looked for on YouTube Music; nothing plays from Spotify.", plural(n, "song")),
+        SpotifyTarget::New(_) => plural(n, "song"),
         SpotifyTarget::Existing(_) => format!("{} from Spotify weren't found for sure on YouTube Music.", plural(n, "song")),
     };
     ui.label(RichText::new(intro).color(theme::text_2()));
     if matches!(&d.target, SpotifyTarget::New(list) if list.cut) {
-        ui.colored_label(theme::warn(), "Spotify only shows the first 100 songs of a playlist, so any after that can't come along.");
+        ui.colored_label(theme::warn(), "Spotify only shares a playlist's first 100 songs.");
     }
     ui.add_space(4.0);
     let done = rows.iter().filter(|r| r.m.done()).count();
-    match_progress(ui, done, n, "Tick the songs to keep, and check the ones marked ⚠ — the list shows what was found on YouTube Music.");
+    match_progress(ui, done, n, rows.iter().any(|r| r.m.unsure()));
     egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         for (i, row) in rows.iter_mut().enumerate() {
             match_row(ui, ("spotify-pick", token, i), &mut row.m);
@@ -850,12 +837,9 @@ pub fn spotify(app: &mut App, ui: &mut Ui, d: &mut SpotifyImport, accent: Color3
     let picked = rows.iter().filter(|r| r.m.include).count();
     ui.add_space(4.0);
     ui.label(
-        RichText::new(
-            "After this it follows the playlist on Spotify: new songs there come in by themselves when they're found for sure, \
-             and the others wait for you to check them. Songs you leave unticked aren't asked about again.",
-        )
-        .size(11.5)
-        .color(theme::text_3()),
+        RichText::new("Stays in sync with the playlist on Spotify. Unticked songs aren't asked about again.")
+            .size(11.5)
+            .color(theme::text_3()),
     );
     let existing = match &d.target {
         SpotifyTarget::Existing(id) => Some(*id),
@@ -986,7 +970,7 @@ pub fn add_songs_dialog(app: &mut App, ui: &mut Ui, d: &mut AddSongs, accent: Co
     ui.label(RichText::new(format!("Which songs go on “{name}”?")).size(17.0).strong());
     let n = d.rows.len();
     let what = if n == 1 { "One of your songs wasn't".to_string() } else { format!("{n} of your songs weren't") };
-    ui.label(RichText::new(format!("{what} found for sure on YouTube Music. Tick the ones to add, and check what was found for them.")).color(theme::text_2()));
+    ui.label(RichText::new(format!("{what} found for sure on YouTube Music.")).color(theme::text_2()));
     ui.add_space(4.0);
     egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in d.rows.iter_mut() {

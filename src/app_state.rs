@@ -9,12 +9,11 @@ use crate::{db, history, jobs, watcher, youtube};
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::Connection;
-use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use crate::events::Events;
+use crate::events::{Event, Events};
 
 pub struct Core {
     pub events: Arc<Events>,
@@ -34,7 +33,7 @@ pub struct Core {
     pub cache_dir: PathBuf,
     /// The song currently playing, as last reported by the UI (saved if the app is closed).
     pub pending_play: Mutex<Option<PlaySession>>,
-    /// Limits how many ffmpeg conversions run at once.
+    /// Limits how many conversions run at once.
     pub heavy: Semaphore,
 }
 
@@ -63,7 +62,9 @@ impl Core {
             .unwrap_or_default();
         // A song that was playing when the app last closed: store it as a "stopped" play.
         history::finalize_pending(&conn);
-        let tools = Tools::detect(settings.ytdlp_path.as_deref(), settings.ffmpeg_path.as_deref());
+        let tools_dir = crate::installer::dir(&data_dir);
+        crate::installer::clean_leftovers(&tools_dir);
+        let tools = Tools::detect(&settings, &tools_dir);
         let events = Arc::new(Events::default());
         Ok(Arc::new(Core {
             jobs: jobs::Jobs::new(events.clone()),
@@ -101,7 +102,7 @@ impl Core {
                     while rx.recv_timeout(Duration::from_millis(400)).is_ok() {}
                     if let Err(e) = library::rescan_and_publish(&core) {
                         eprintln!("rescan failed: {e:#}");
-                        core.emit("toast", serde_json::json!({ "kind": "error", "message": format!("Library scan failed: {e}") }));
+                        core.emit(Event::Toast { error: true, message: format!("Library scan failed: {e}") });
                     }
                 }
             })
@@ -137,7 +138,7 @@ impl Core {
 
     pub fn redetect_tools(&self) {
         let s = self.settings.read().clone();
-        *self.tools.write() = Tools::detect(s.ytdlp_path.as_deref(), s.ffmpeg_path.as_deref());
+        *self.tools.write() = Tools::detect(&s, &crate::installer::dir(&self.data_dir));
     }
 
     /// Folders to scan: library folders (recursive) + folder playlists.
@@ -160,8 +161,8 @@ impl Core {
         roots
     }
 
-    pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
-        self.events.emit(event, payload);
+    pub fn emit(&self, event: Event) {
+        self.events.emit(event);
     }
 
     /// Called when the app quits.

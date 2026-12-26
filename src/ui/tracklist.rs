@@ -270,7 +270,7 @@ pub fn covers_toggle(app: &mut App, ui: &Ui, cell: Rect) {
         .interact(rect, ui.scope_id().with("covers-toggle"), Sense::click())
         .on_hover_text(if on { "Covers: ON" } else { "Covers: OFF" })
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() && !super::skin::button(ui.painter(), rect, false) {
+    if resp.hovered() {
         ui.painter().rect_filled(rect, 4, theme::hover());
     }
     let color = if on {
@@ -463,7 +463,7 @@ pub fn column_lines(app: &mut App, ui: &Ui, head: Rect, layout: &str, cols: &[He
         let resp = ui
             .interact(hit, ui.scope_id().with(("col-line", layout, a.col.key())), Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::ResizeColumn)
-            .on_hover_text("Drag to make the columns wider or narrower · double-click to reset");
+            .on_hover_text("Double-click to reset");
         let active = resp.hovered() || resp.dragged();
         let color = if active { accent.text } else { theme::text_3().gamma_multiply(0.5) };
         let inset = if active { 3.0 } else { 6.0 };
@@ -537,28 +537,23 @@ pub fn show(app: &mut App, ui: &mut Ui, list: &mut TrackList, ctx: &Context, sho
             covers_toggle(app, ui, cell);
             continue;
         }
-        if let Some(&(_, default)) = text_defaults.iter().find(|(c, _)| *c == col) {
-            head_cols.push(HeadCol { col, weight: Some(col_weight(&app.prefs, layout, col, default)), left: cell.left(), width: w });
-        } else if col != Col::Num {
-            head_cols.push(HeadCol { col, weight: None, left: cell.left(), width: w });
-        }
+        let weight = text_defaults.iter().find(|(c, _)| *c == col).map(|&(_, default)| col_weight(&app.prefs, layout, col, default));
+        head_cols.push(HeadCol { col, weight, left: cell.left(), width: w });
         let key = sort_key(col);
         let active = key.is_some_and(|k| k == sort.0);
         let text = if active { format!("{} {}", col.label(), if sort.1 { "▾" } else { "▴" }) } else { col.label().to_string() };
         let color = if active { accent.text } else { theme::text_3() };
         // The "−" always sits at the right end of the column.
         let mut label_rect = col.text_rect(cell);
-        if col != Col::Num {
-            if !col.right_aligned() {
-                label_rect.max.x -= MINUS_W;
-            }
-            let minus = Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0));
-            let resp = ui.interact(minus, ui.scope_id().with(("hide-col", col.key())), Sense::click());
-            let color = if resp.hovered() { accent.text } else { theme::text_3().gamma_multiply(0.7) };
-            ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", FontId::proportional(14.0), color);
-            if resp.on_hover_text(format!("Hide {name} to save space")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                toggle = Some(col);
-            }
+        if !col.right_aligned() {
+            label_rect.max.x -= MINUS_W;
+        }
+        let minus = Rect::from_center_size(Pos2::new(cell.right() - 7.0, cell.center().y), Vec2::splat(16.0));
+        let resp = ui.interact(minus, ui.scope_id().with(("hide-col", col.key())), Sense::click());
+        let minus_color = if resp.hovered() { accent.text } else { theme::text_3().gamma_multiply(0.7) };
+        ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", FontId::proportional(14.0), minus_color);
+        if resp.on_hover_text(format!("Hide {name}")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            toggle = Some(col);
         }
         if col.right_aligned() {
             clipped_text_right(ui, label_rect, &text, font.clone(), color);

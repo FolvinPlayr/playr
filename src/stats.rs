@@ -55,8 +55,7 @@ pub struct PlayRec {
     pub manual: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct TrackStats {
     /// Number of times the song was started.
     pub plays: u32,

@@ -52,13 +52,10 @@ fn tile(ui: &mut Ui, label: &str, value: String, sub: String) {
     });
 }
 
-fn card(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     widgets::card(ui, theme::surface(), 8, 12, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title).size(15.0).strong());
-        if !sub.is_empty() {
-            ui.label(RichText::new(sub).size(11.5).color(theme::text_3()));
-        }
         ui.add_space(6.0);
         add(ui);
     });
@@ -78,7 +75,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 }
             });
-            ui.label(RichText::new("A song counts as played once you've heard 80% of it.").color(theme::text_3()));
             ui.add_space(10.0);
             let Some(data) = app.stats_view.data.clone() else {
                 if app.stats_view.loading {
@@ -91,7 +87,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(if data.days.is_some() { "No listening in this period" } else { "No listening history yet" }).size(16.0));
-                    ui.label(RichText::new("Play some songs — stats appear here as you listen.").color(theme::text_3()));
                 });
                 return;
             }
@@ -129,7 +124,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             } else {
                 data.daily.iter().map(|d| (d.day.clone(), d.listens, d.minutes)).collect()
             };
-            card(ui, if weekly { "Plays per week" } else { "Plays per day" }, "", |ui| {
+            card(ui, if weekly { "Plays per week" } else { "Plays per day" }, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
                 let max = buckets.iter().map(|b| b.1).max().unwrap_or(1).max(1) as f32;
                 let n = buckets.len().max(1) as f32;
@@ -146,7 +141,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             });
 
-            card(ui, "When you listen", "Plays by hour of the day", |ui| {
+            card(ui, "Plays by hour of the day", |ui| {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), Sense::hover());
                 let max = data.hours.iter().copied().max().unwrap_or(1).max(1) as f32;
                 let bw = rect.width() / 24.0;
@@ -166,9 +161,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
             let narrow = ui.available_width() < 720.0;
             two_cards(ui, narrow, app, |ui, app| {
-                card(ui, "Top songs", "Most full listens in this period", |ui| ranks(app, ui, &data.top_tracks, false));
+                card(ui, "Top songs", |ui| ranks(app, ui, &data.top_tracks, false));
             }, |ui, app| {
-                card(ui, "Top bands", "Full listens across all their songs", |ui| {
+                card(ui, "Top bands", |ui| {
                     if data.top_bands.is_empty() {
                         ui.label(RichText::new("No bands yet.").color(theme::text_3()));
                     }
@@ -194,14 +189,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 });
             });
             two_cards(ui, narrow, app, |ui, app| {
-                card(ui, "Skipped most", "Share of plays you skipped before 80% (at least 2 skips)", |ui| {
+                card(ui, "Skipped most", |ui| {
                     if data.most_skipped.is_empty() {
                         ui.label(RichText::new("No song has been skipped twice yet.").color(theme::text_3()));
                     }
                     ranks(app, ui, &data.most_skipped, true)
                 });
             }, |ui, app| {
-                card(ui, "Recently played", "Your last plays and how much of each you heard", |ui| {
+                card(ui, "Recently played", |ui| {
                     for r in data.recent.iter().take(40) {
                         split_row(
                             ui,

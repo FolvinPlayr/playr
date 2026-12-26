@@ -1,14 +1,12 @@
 //! Cover art suggestions from the web, and waveforms for the seek bar.
 
 use crate::app_state::Core;
-use crate::{tags, tools, youtube};
-use anyhow::{bail, Context, Result};
-use serde::Serialize;
-use serde_json::Value;
-use std::path::PathBuf;
+use crate::audio::{self, Sound};
+use crate::{net, tags, youtube};
+use anyhow::{bail, ensure, Context, Result};
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CoverSuggestion {
     /// Full-size image.
     pub url: String,
@@ -18,20 +16,8 @@ pub struct CoverSuggestion {
     pub source: String,
 }
 
-fn get_json(url: &str, query: &[(&str, &str)]) -> Result<Value> {
-    let mut req = youtube::agent().get(url);
-    for (k, v) in query {
-        req = req.query(*k, *v);
-    }
-    let mut resp = req.call()?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status().as_u16());
-    }
-    Ok(resp.body_mut().with_config().limit(8 * 1024 * 1024).read_json()?)
-}
-
 fn deezer_tracks(q: &str) -> Vec<CoverSuggestion> {
-    let Ok(v) = get_json("https://api.deezer.com/search", &[("q", q), ("limit", "8")]) else { return vec![] };
+    let Ok(v) = net::get_json("https://api.deezer.com/search", &[("q", q), ("limit", "8")], None) else { return vec![] };
     v["data"]
         .as_array()
         .into_iter()
@@ -49,7 +35,7 @@ fn deezer_tracks(q: &str) -> Vec<CoverSuggestion> {
 }
 
 fn deezer_artist(artist: &str) -> Vec<CoverSuggestion> {
-    let Ok(v) = get_json("https://api.deezer.com/search/artist", &[("q", artist), ("limit", "1")]) else { return vec![] };
+    let Ok(v) = net::get_json("https://api.deezer.com/search/artist", &[("q", artist), ("limit", "1")], None) else { return vec![] };
     v["data"]
         .as_array()
         .into_iter()
@@ -67,7 +53,7 @@ fn deezer_artist(artist: &str) -> Vec<CoverSuggestion> {
 }
 
 fn itunes(q: &str) -> Vec<CoverSuggestion> {
-    let Ok(v) = get_json("https://itunes.apple.com/search", &[("term", q), ("entity", "song"), ("limit", "8")]) else { return vec![] };
+    let Ok(v) = net::get_json("https://itunes.apple.com/search", &[("term", q), ("entity", "song"), ("limit", "8")], None) else { return vec![] };
     v["results"]
         .as_array()
         .into_iter()
@@ -135,11 +121,7 @@ pub fn download_image(url: &str) -> Result<Vec<u8>> {
     if !url.starts_with("https://") {
         bail!("only https images can be used");
     }
-    let mut resp = youtube::agent().get(url).call()?;
-    if !resp.status().is_success() {
-        bail!("couldn't download the picture (HTTP {})", resp.status().as_u16());
-    }
-    Ok(resp.body_mut().with_config().limit(20 * 1024 * 1024).read_to_vec()?)
+    net::get_bytes(url, 20 * 1024 * 1024).context("couldn't download the picture")
 }
 
 /// Downloads a suggested picture into the cache and returns the local file path.
@@ -167,35 +149,67 @@ pub fn waveform(core: &Core, id: i64) -> Result<Vec<u8>> {
             return Ok(data);
         }
     }
-    let ffmpeg = core.tools.read().require_ffmpeg()?.to_path_buf();
     let _permit = core.heavy.acquire();
-    let out = tools::command(&ffmpeg)
-        .args(["-hide_banner", "-v", "error", "-nostdin", "-i"])
-        .arg(&track.path)
-        .args(["-map", "0:a:0", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"])
-        .output()?;
-    if !out.status.success() || out.stdout.len() < 4 {
-        bail!("couldn't read the audio");
-    }
-    let samples: Vec<i16> = out.stdout.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-    let per = (samples.len() / WAVE_BARS).max(1);
-    let mut bars: Vec<f32> = (0..WAVE_BARS)
-        .map(|i| {
-            let chunk = samples.get(i * per..((i + 1) * per).min(samples.len())).unwrap_or(&[]);
-            if chunk.is_empty() {
-                return 0.0;
-            }
-            // Root-mean-square follows perceived loudness better than raw peaks.
-            let sum: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
-            (sum / chunk.len() as f64).sqrt() as f32
-        })
-        .collect();
-    let max = bars.iter().cloned().fold(1.0f32, f32::max);
-    for b in &mut bars {
-        *b = (*b / max).powf(0.8);
-    }
-    let data: Vec<u8> = bars.iter().map(|b| (b * 255.0).round() as u8).collect();
+    let data = crate::util::guarded(|| outline(Path::new(&track.path)))?;
     std::fs::create_dir_all(&dir)?;
     let _ = std::fs::write(&cached, &data);
     Ok(data)
+}
+
+/// The loudness outline of a sound file.
+fn outline(path: &Path) -> Result<Vec<u8>> {
+    // Loudness at this many spots a second is plenty for WAVE_BARS bars.
+    const SPOTS: usize = 100;
+    let mut reader = audio::open_file(path).map_err(anyhow::Error::msg)?;
+    let mut sound = Sound::default();
+    // Mean of the squares of each spot, and of the one being filled.
+    let mut spots: Vec<f32> = Vec::new();
+    let (mut sum, mut n) = (0.0f32, 0usize);
+    while reader.next(&mut sound).unwrap_or(false) {
+        let ch = sound.layout.channels().max(1);
+        let per = (sound.rate as usize / SPOTS).max(1);
+        for f in sound.samples.chunks_exact(ch) {
+            let m = f.iter().sum::<f32>() / ch as f32;
+            sum += m * m;
+            n += 1;
+            if n >= per {
+                spots.push(sum / n as f32);
+                (sum, n) = (0.0, 0);
+            }
+        }
+    }
+    if n > 0 {
+        spots.push(sum / n as f32);
+    }
+    ensure!(!spots.is_empty(), "couldn't read the audio");
+    // Root-mean-square follows perceived loudness better than raw peaks.
+    let mut bars: Vec<f32> = (0..WAVE_BARS)
+        .map(|i| {
+            let from = i * spots.len() / WAVE_BARS;
+            let to = ((i + 1) * spots.len() / WAVE_BARS).max(from + 1);
+            let part = &spots[from..to.min(spots.len())];
+            (part.iter().sum::<f32>() / part.len().max(1) as f32).sqrt()
+        })
+        .collect();
+    let max = bars.iter().copied().fold(1.0 / 32768.0, f32::max);
+    for b in &mut bars {
+        *b = (*b / max).powf(0.8);
+    }
+    Ok(bars.iter().map(|b| (b * 255.0).round() as u8).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prints the outlines of the songs in PLAYR_MEDIA: `cargo test outlines -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn outlines() {
+        for path in std::env::var("PLAYR_MEDIA").unwrap().lines() {
+            let t = std::time::Instant::now();
+            let bars = outline(Path::new(path)).unwrap();
+            println!("{path}|{:.0}|{bars:?}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 }

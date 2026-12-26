@@ -117,7 +117,7 @@ fn find_dash_split(s: &str) -> Option<(String, String)> {
             if pat == " -" && s[idx + pat.len()..].starts_with(' ') {
                 continue;
             }
-            if best.map_or(true, |(b, _)| idx < b) {
+            if best.is_none_or(|(b, _)| idx < b) {
                 best = Some((idx, pat.len()));
             }
         }
@@ -414,7 +414,6 @@ pub fn resolve(items: &[Analysis]) -> Vec<Parsed> {
 }
 
 /// Convenience for one-off parsing (no library context).
-#[allow(dead_code)]
 pub fn parse_single(stem: &str) -> Parsed {
     resolve(&[analyze(stem)]).remove(0)
 }

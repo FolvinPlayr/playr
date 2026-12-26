@@ -1,7 +1,6 @@
 //! Small drawing helpers shared by the views.
 
 use super::images::{ImgKey, Images};
-use super::skin;
 use super::theme;
 use super::App;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Ui, Vec2};
@@ -149,17 +148,9 @@ pub fn mosaic(ui: &Ui, images: &mut Images, covers: &[i64], rect: Rect, seed: &s
     }
 }
 
-/// A filled box around `add`; with a skin, a wooden board.
+/// A filled box around `add`.
 pub fn card<R>(ui: &mut Ui, fill: Color32, radius: u8, margin: i8, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    if skin::get().is_none() {
-        return egui::Frame::NONE.fill(fill).corner_radius(radius).inner_margin(margin).show(ui, add);
-    }
-    let bg = ui.painter().add(egui::Shape::Noop);
-    let r = egui::Frame::NONE.inner_margin(margin + skin::pad()).show(ui, add);
-    if let Some(shape) = skin::board_shape(ui.ctx(), r.response.rect) {
-        ui.painter().set(bg, shape);
-    }
-    r
+    egui::Frame::NONE.fill(fill).corner_radius(radius).inner_margin(margin).show(ui, add)
 }
 
 /// A flat icon button (a symbol, with a tooltip).
@@ -173,7 +164,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, size: f32, active: Option
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(side.max(galley.size().x + 10.0), side), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
-    if resp.hovered() && !skin::button(ui.painter(), rect, false) {
+    if resp.hovered() {
         ui.painter().rect_filled(rect, 4, theme::hover());
     }
     paint_ink_centered(ui, galley, rect.center(), color);
@@ -205,12 +196,15 @@ const CHIP_PAD: f32 = 5.0;
 const CHIP_GAP: f32 = 3.0;
 
 /// A small, tight button that sits in a line of text ("⬇ Save" after a song's band):
-/// (symbol, words). With `accent`, tinted in it so it stands out.
+/// (symbol, words), or just words ("⋮"). With `accent`, tinted in it so it stands out.
 pub fn chip(ui: &mut Ui, chip: (&str, &str), tip: &str, accent: Option<theme::Accent>) -> Response {
     let color = accent.map_or(theme::text_2(), |a| a.text);
-    let mut button = egui::Button::new((egui::RichText::new(chip.0).size(10.0).color(color), egui::RichText::new(chip.1).size(11.0).color(color)))
-        .gap(CHIP_GAP)
-        .small();
+    let words = egui::RichText::new(chip.1).size(11.0).color(color);
+    let mut button = if chip.0.is_empty() {
+        egui::Button::new(words).small()
+    } else {
+        egui::Button::new((egui::RichText::new(chip.0).size(10.0).color(color), words)).gap(CHIP_GAP).small()
+    };
     if let Some(a) = accent {
         button = button.fill(a.main.gamma_multiply(0.28));
     }
@@ -224,7 +218,8 @@ pub fn chip(ui: &mut Ui, chip: (&str, &str), tip: &str, accent: Option<theme::Ac
 
 /// How wide `chip` makes this button.
 pub fn chip_width(ui: &Ui, chip: (&str, &str)) -> f32 {
-    text_width(ui, chip.0, 10.0) + CHIP_GAP + text_width(ui, chip.1, 11.0) + 2.0 * CHIP_PAD
+    let symbol = if chip.0.is_empty() { 0.0 } else { text_width(ui, chip.0, 10.0) + CHIP_GAP };
+    symbol + text_width(ui, chip.1, 11.0) + 2.0 * CHIP_PAD
 }
 
 /// How wide `pill` makes a label with this text.
@@ -299,7 +294,6 @@ pub fn clipped_text_right(ui: &Ui, rect: Rect, text: &str, font: FontId, color: 
 /// right. `art` draws the picture into the square it's given; `text` lays out the kicker,
 /// title, numbers and buttons from the top down.
 pub fn page_header(app: &mut App, ui: &mut Ui, art: impl FnOnce(&mut App, &mut Ui, Rect, Response), text: impl FnOnce(&mut App, &mut Ui)) {
-    const GAP: f32 = 20.0;
     let id = ui.scope_id().with("page-header");
     // The text's height (from the last frame) sets the picture's size.
     let h: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(112.0);
@@ -309,7 +303,13 @@ pub fn page_header(app: &mut App, ui: &mut Ui, art: impl FnOnce(&mut App, &mut U
     let pic = Rect::from_min_size(Pos2::new(top.x, top.y + (h - side).max(0.0)), Vec2::splat(side));
     let resp = ui.interact(pic, id.with("art"), Sense::click());
     art(app, ui, pic, resp);
-    let room = Rect::from_min_max(Pos2::new(pic.right() + GAP, top.y), area.max);
+    // Long names wrap early enough to leave the visualizer its room (when there is enough).
+    let left = pic.right() + GAP;
+    let mut right = area.right();
+    if app.prefs.viz_open && right - VIZ_MIN_W - 2.0 * GAP >= left + 300.0 {
+        right -= VIZ_MIN_W + 2.0 * GAP;
+    }
+    let room = Rect::from_min_max(Pos2::new(left, top.y), Pos2::new(right, area.bottom()));
     let mut col = ui.new_child(egui::UiBuilder::new().id_salt("page-header-text").max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
     text(app, &mut col);
     let used = col.min_rect();
@@ -319,12 +319,24 @@ pub fn page_header(app: &mut App, ui: &mut Ui, art: impl FnOnce(&mut App, &mut U
     }
     let bottom = used.bottom().max(pic.bottom());
     ui.advance_cursor_after_rect(Rect::from_min_max(top, Pos2::new(area.right(), bottom)));
-    if app.prefs.viz_open {
-        // As far right as it goes, as tall as the picture, and as wide as the text leaves room for.
-        let right = area.right();
-        let left = (used.right() + 2.0 * GAP).max(right - 620.0);
-        if right - left >= 140.0 {
-            super::viz::header_block(app, ui, Rect::from_min_max(Pos2::new(left, pic.top()), Pos2::new(right, bottom)));
-        }
+    header_viz(app, ui, used.right(), Rect::from_min_max(pic.left_top(), Pos2::new(area.right(), bottom)));
+}
+
+/// The playing song's picture in the place of its list's own (`page_header`'s `art`).
+pub fn playing_picture(app: &mut App, ui: &Ui, key: ImgKey, rect: Rect, seed: &str, radius: u8) {
+    image_or_placeholder(ui, &mut app.images, Some(key), rect, seed, radius);
+}
+
+/// Room between a page header's picture, text and visualizer (twice this before the last).
+const GAP: f32 = 20.0;
+/// The visualizer isn't shown in less room than this.
+const VIZ_MIN_W: f32 = 140.0;
+
+/// The visualizer, while it's on, in a page's `header`: as far right as it goes, as tall as the
+/// header, and as wide as the text (which ends at `text_right`) leaves room for.
+pub fn header_viz(app: &mut App, ui: &mut Ui, text_right: f32, header: Rect) {
+    let left = (text_right + 2.0 * GAP).max(header.right() - 620.0);
+    if app.prefs.viz_open && header.right() - left >= VIZ_MIN_W {
+        super::viz::header_block(app, ui, Rect::from_min_max(Pos2::new(left, header.top()), header.max));
     }
 }

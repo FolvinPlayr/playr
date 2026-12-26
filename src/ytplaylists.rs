@@ -20,14 +20,12 @@ use crate::youtube::{self, SearchResult};
 use crate::{db, library, lookup, spotify, util, ytapi, ytweb};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct YtPlaylistOut {
     pub id: i64,
     pub name: String,
@@ -357,8 +355,7 @@ fn replace_items(conn: &Connection, playlist: i64, items: &[(OnlineItem, Option<
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Imported {
     pub id: i64,
     pub name: String,
@@ -402,8 +399,7 @@ pub fn import(core: &Core, list_id: &str) -> Result<Imported> {
 }
 
 /// What a sync changed.
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct Synced {
     pub added: usize,
     pub removed: usize,
@@ -577,6 +573,9 @@ pub fn remove_items(core: &Core, id: i64, video_ids: &[String]) -> Result<()> {
     library::refresh(core)
 }
 
+/// The songs found on YouTube Music for one of yours, and how sure the best one is.
+pub type Found = (Vec<SearchResult>, Confidence);
+
 /// What adding songs to one of your playlists did.
 #[derive(Debug, Clone, Default)]
 pub struct AddedSongs {
@@ -585,7 +584,7 @@ pub struct AddedSongs {
     pub already: usize,
     /// Your songs that weren't found for sure on YouTube Music: what was found (or why the
     /// search failed), for you to check, by track id.
-    pub unsure: Vec<(i64, Result<(Vec<SearchResult>, Confidence), String>)>,
+    pub unsure: Vec<(i64, Result<Found, String>)>,
     /// Why YouTube didn't take the rest, when it stopped partway.
     pub error: Option<String>,
 }
@@ -760,9 +759,12 @@ pub fn load_links(conn: &Connection, tracks: &[library::TrackOut]) -> Result<Has
 pub fn download_many(core: &Arc<Core>, items: &[OnlineItem], folder: &str, format: &str, embed: bool, job: &JobHandle) -> Result<String> {
     let todo: Vec<&OnlineItem> = {
         let snap = core.snapshot.read().clone();
-        items.iter().filter(|i| snap.local_copy(i).is_none()).collect()
+        items.iter().filter(|i| snap.local_copy(i).is_none() && !core.yt.is_downloading(&i.video_id)).collect()
     };
     if todo.is_empty() {
+        if items.iter().any(|i| core.yt.is_downloading(&i.video_id)) {
+            return Ok("Already downloading".into());
+        }
         return Ok("You already have all of these songs".into());
     }
     std::fs::create_dir_all(folder).with_context(|| format!("can't create folder {folder}"))?;
@@ -774,8 +776,8 @@ pub fn download_many(core: &Arc<Core>, items: &[OnlineItem], folder: &str, forma
         if job.cancelled() {
             break;
         }
-        // Saved meanwhile (from its own row, say)?
-        if core.snapshot.read().local_copy(item).is_some() {
+        // Saved meanwhile (from its own row, say), or being saved right now?
+        if core.snapshot.read().local_copy(item).is_some() || core.yt.is_downloading(&item.video_id) {
             continue;
         }
         if i > 0 {
@@ -815,8 +817,13 @@ pub fn download_many(core: &Arc<Core>, items: &[OnlineItem], folder: &str, forma
     if !failed.is_empty() {
         summary += &format!(" — failed: {}", failed.join("; "));
     }
+    let nothing = saved == 0 && (!failed.is_empty() || stopped.is_some());
     if let Some(why) = stopped {
         summary += &format!(" — stopped: {why}");
+    }
+    // Shown as failed, not done, when not one song was saved.
+    if nothing {
+        bail!(summary);
     }
     Ok(summary)
 }
@@ -824,8 +831,7 @@ pub fn download_many(core: &Arc<Core>, items: &[OnlineItem], folder: &str, forma
 // ---------------------------------------------------------------------------------------------
 // Exporting a folder playlist to the account
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Confidence {
     /// Downloaded from YouTube: it's that very video.
     Known,
@@ -836,10 +842,8 @@ pub enum Confidence {
     NotFound,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ExportMatch {
-    pub track_id: i64,
     /// Best first.
     pub candidates: Vec<SearchResult>,
     pub confidence: Confidence,
@@ -859,14 +863,13 @@ pub fn match_track(core: &Core, track_id: i64) -> Result<ExportMatch> {
             duration_text: None,
             thumbnail: Some(format!("https://i.ytimg.com/vi/{video}/mqdefault.jpg")),
             thumbnail_large: None,
-            kind: "song".into(),
             extra: None,
             video_id: video,
         };
-        return Ok(ExportMatch { track_id, candidates: vec![known], confidence: Confidence::Known });
+        return Ok(ExportMatch { candidates: vec![known], confidence: Confidence::Known });
     }
     let (candidates, confidence) = find_song(&t.band, &t.title, Some(t.duration).filter(|d| *d > 0.0))?;
-    Ok(ExportMatch { track_id, candidates, confidence })
+    Ok(ExportMatch { candidates, confidence })
 }
 
 /// Finds a song on YouTube Music: the results, best first, and how sure the first one is
@@ -900,8 +903,7 @@ pub fn find_song(artist: &str, title: &str, duration: Option<f64>) -> Result<(Ve
     Ok((scored.into_iter().map(|(_, r)| r).take(6).collect(), confidence))
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct ExportState {
     /// The YouTube playlist an earlier export made.
     pub yt_playlist_id: Option<String>,
@@ -921,8 +923,7 @@ pub fn export_state(core: &Core, playlist: i64) -> Result<ExportState> {
     Ok(ExportState { yt_playlist_id: Some(yt), title: Some(title), decided })
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ExportPick {
     pub track_id: i64,
     /// None: leave the song out (and don't ask again next time).
@@ -1496,7 +1497,7 @@ pub fn start_sync(core: Arc<Core>) {
                 exports_at = Some(Instant::now());
                 for &id in snap.yt_exports.keys() {
                     match sync_export(&core, id) {
-                        Ok(Some(what)) => core.emit("toast", serde_json::json!({ "kind": "info", "message": what })),
+                        Ok(Some(what)) => core.emit(crate::events::Event::Toast { error: false, message: what }),
                         Ok(None) => {}
                         Err(e) => {
                             if set_export_note(&core, id, Some(&format!("Couldn't sync: {e:#}"))).unwrap_or(false) {

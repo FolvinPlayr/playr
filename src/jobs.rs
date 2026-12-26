@@ -1,26 +1,28 @@
 //! Background jobs (downloads, conversions, batch edits) with progress reporting.
 
-use crate::util;
+use crate::events::{Event, Events};
 use parking_lot::Mutex;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::events::Events;
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
 pub struct Job {
     pub id: u64,
-    /// "download" | "convert" | "tags"
-    pub kind: String,
     pub title: String,
-    /// "running" | "done" | "error" | "cancelled"
-    pub status: String,
+    pub status: JobStatus,
     pub progress: f64,
     pub message: String,
-    pub created_at: i64,
+    /// The file it made, for "Show in folder".
     pub result_path: Option<String>,
 }
 
@@ -62,7 +64,7 @@ impl Jobs {
         Self { events, inner: Mutex::new(Inner { jobs: Vec::new(), next_id: 1, cancels: HashMap::new(), last_emit: HashMap::new() }) }
     }
 
-    pub fn start(&self, kind: &str, title: &str) -> JobHandle {
+    pub fn start(&self, title: &str) -> JobHandle {
         let cancel = Arc::new(AtomicBool::new(false));
         let id = {
             let mut g = self.inner.lock();
@@ -70,17 +72,15 @@ impl Jobs {
             g.next_id += 1;
             g.jobs.push(Job {
                 id,
-                kind: kind.into(),
                 title: title.into(),
-                status: "running".into(),
+                status: JobStatus::Running,
                 progress: 0.0,
                 message: "Starting…".into(),
-                created_at: util::now(),
                 result_path: None,
             });
             // Keep the list short: drop the oldest finished jobs.
             while g.jobs.len() > 40 {
-                if let Some(pos) = g.jobs.iter().position(|j| j.status != "running") {
+                if let Some(pos) = g.jobs.iter().position(|j| j.status != JobStatus::Running) {
                     let old = g.jobs.remove(pos);
                     g.cancels.remove(&old.id);
                     g.last_emit.remove(&old.id);
@@ -102,7 +102,7 @@ impl Jobs {
                 f(job);
             }
             let now = Instant::now();
-            let due = g.last_emit.get(&id).map_or(true, |t| now.duration_since(*t) > Duration::from_millis(150));
+            let due = g.last_emit.get(&id).is_none_or(|t| now.duration_since(*t) > Duration::from_millis(150));
             if force || due {
                 g.last_emit.insert(id, now);
                 true
@@ -131,7 +131,7 @@ impl Jobs {
     pub fn done(&self, h: &JobHandle, message: impl Into<String>, result_path: Option<String>) {
         let message = message.into();
         self.update(h.id, true, |j| {
-            j.status = "done".into();
+            j.status = JobStatus::Done;
             j.progress = 1.0;
             j.message = message;
             j.result_path = result_path;
@@ -142,7 +142,7 @@ impl Jobs {
         let error = error.into();
         let cancelled = h.cancelled();
         self.update(h.id, true, |j| {
-            j.status = if cancelled { "cancelled".into() } else { "error".into() };
+            j.status = if cancelled { JobStatus::Cancelled } else { JobStatus::Failed };
             j.message = if cancelled { "Cancelled".into() } else { error };
         });
     }
@@ -154,7 +154,13 @@ impl Jobs {
     }
 
     pub fn clear_finished(&self) {
-        self.inner.lock().jobs.retain(|j| j.status == "running");
+        {
+            let mut g = self.inner.lock();
+            g.jobs.retain(|j| j.status == JobStatus::Running);
+            let running: Vec<u64> = g.jobs.iter().map(|j| j.id).collect();
+            g.cancels.retain(|id, _| running.contains(id));
+            g.last_emit.retain(|id, _| running.contains(id));
+        }
         self.emit();
     }
 
@@ -163,7 +169,6 @@ impl Jobs {
     }
 
     fn emit(&self) {
-        let list = self.list();
-        self.events.emit("jobs-updated", list);
+        self.events.emit(Event::JobsUpdated(self.list()));
     }
 }

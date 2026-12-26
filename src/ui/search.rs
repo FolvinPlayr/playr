@@ -230,17 +230,6 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                     ui.ctx().request_repaint_after(wait - t.elapsed());
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let running = app.jobs.iter().filter(|j| j.status == "running").count();
-                if !app.jobs.is_empty() {
-                    let label = if running > 0 { format!("⬇ {running}") } else { "⬇".into() };
-                    let accent = theme::accent(&app.settings.accent);
-                    let color = if running > 0 { Some(accent.text) } else { None };
-                    if icon_button(ui, &label, "Downloads & tasks", 14.0, color).clicked() {
-                        app.jobs_open = !app.jobs_open;
-                    }
-                }
-            });
         });
     });
 }
@@ -262,8 +251,7 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new("YOUTUBE MUSIC").size(10.5).color(theme::text_3()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let before = app.search.tab;
-                        ui.selectable_value(&mut app.search.tab, Tab::Playlists, "Playlists")
-                            .on_hover_text("Playlists people made on YouTube — click one to import it");
+                        ui.selectable_value(&mut app.search.tab, Tab::Playlists, "Playlists");
                         ui.selectable_value(&mut app.search.tab, Tab::Videos, "Videos");
                         ui.selectable_value(&mut app.search.tab, Tab::Songs, "Songs");
                         if before != app.search.tab {
@@ -272,8 +260,23 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                     });
                 });
                 if !app.has_ytdlp {
-                    ui.label(RichText::new("YouTube Music needs yt-dlp. Install it (or set its location in Settings).").color(theme::warn()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("YouTube Music needs yt-dlp.").color(theme::warn()));
+                        if ui.button("Install…").clicked() {
+                            app.search.open = false;
+                            super::install::open(app, Some("Searching YouTube Music needs yt-dlp."));
+                        }
+                    });
                     return;
+                }
+                if !app.has_deno && !crate::installer::busy(crate::installer::Tool::Deno) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Without Deno, YouTube can hide some songs from yt-dlp.").size(12.0).color(theme::text_3()));
+                        if ui.small_button("Install…").clicked() {
+                            app.search.open = false;
+                            super::install::open(app, Some("yt-dlp needs Deno to answer YouTube's checks."));
+                        }
+                    });
                 }
                 if app.search.loading {
                     ui.horizontal(|ui| {
@@ -337,7 +340,7 @@ pub fn results_popup(app: &mut App, ctx: &egui::Context) {
                             app.search.open = false;
                         }
                         let r2 = r.clone();
-                        resp.on_hover_text("Click to play · Shift+Enter adds to the queue").context_menu(|ui| {
+                        resp.on_hover_text("Shift+Enter adds it to the queue").context_menu(|ui| {
                             if ui.button("▶  Play now").clicked() {
                                 app.actions.push(Action::PlayNow(Item::Online(online(&r2))));
                                 app.search.open = false;
@@ -404,8 +407,8 @@ fn playlist_rows(app: &mut App, ui: &mut egui::Ui, width: f32) {
             }
             let hint = match (done, busy) {
                 (_, true) => "Importing…",
-                (Some(_), _) => "Already imported — click to open it",
-                _ => "Click to import · right-click for more",
+                (Some(_), _) => "Already imported",
+                _ => "Click to import",
             };
             let p2 = p.clone();
             resp.on_hover_text(hint).context_menu(|ui| {

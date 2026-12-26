@@ -245,7 +245,6 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 _ => widgets::placeholder(ui, rect, "all songs", radius),
             }
         }
-        let art_resp = if playing_cover.is_some() { art_resp.on_hover_text("Showing the cover of the song that's playing") } else { art_resp };
         if let Route::Playlist(id) = route {
             let id = *id;
             art_resp.on_hover_text("Right-click to change the playlist picture").context_menu(|ui| {
@@ -268,7 +267,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&kicker).size(10.5).color(theme::text_3()).strong());
             if matches!(route, Route::Playlist(_)) {
-                widgets::pill(ui, "LOCAL", theme::good()).on_hover_text("Songs from folders on this PC — updates by itself when files are added or deleted");
+                widgets::pill(ui, "LOCAL", theme::good());
             }
         });
         ui.label(RichText::new(&title).size(24.0).strong());
@@ -315,7 +314,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
             if app.lib.band(key).is_some_and(|b| b.unknown) {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("These file names don't start with a band in capitals. Rename them like “BAND NAME song name” or set their Artist tag, and they move to their band.")
+                    RichText::new("To sort these under a band, name them like “BAND NAME song name” or set their Artist tag.")
                         .color(theme::text_3())
                         .size(12.0),
                 );
@@ -330,7 +329,7 @@ fn header(app: &mut App, ui: &mut Ui, route: &Route) {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for f in &p.folders {
-                        let name = actions::folder_name(&f.path);
+                        let name = crate::library::folder_name(&f.path);
                         let color = if f.exists { theme::text_2() } else { theme::bad() };
                         let tip = format!(
                             "{}\n{} songs{}{}",
@@ -438,10 +437,8 @@ fn empty_state(app: &mut App, ui: &mut Ui, route: &Route) {
         let total = source(app, route).len();
         if total > 0 {
             ui.label(RichText::new(format!("No songs match “{}”", app.songs.filter.trim())).size(16.0));
-            ui.label(RichText::new("Try another word — title, band, album and file name are searched.").color(theme::text_3()));
         } else if let Route::Playlist(id) = route {
             ui.label(RichText::new("This folder has no songs yet").size(16.0));
-            ui.label(RichText::new("Put music files into the folder and they show up here automatically.").color(theme::text_3()));
             if let Some(p) = app.lib.playlist(*id) {
                 if ui.button("📂 Open folder").clicked() {
                     app.actions.push(Action::OpenFolder(p.path.clone()));

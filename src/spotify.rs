@@ -3,9 +3,7 @@
 //! playlists and only their first 100 songs. Each song is then found on YouTube Music
 //! (`ytplaylists::import_spotify`); nothing ever plays from Spotify.
 
-use crate::youtube;
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The most songs Spotify's page shows of a playlist.
@@ -47,8 +45,7 @@ pub fn playlist_id(link: &str) -> Option<String> {
     (id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric())).then(|| id.to_string())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Track {
     /// Spotify's URI for it ("spotify:track:…", or "spotify:local:…" for a file someone added).
     pub uri: String,
@@ -83,7 +80,7 @@ pub struct Playlist {
 }
 
 pub fn playlist(id: &str) -> Result<Playlist> {
-    let mut resp = youtube::agent()
+    let mut resp = crate::net::agent()
         .get(&format!("https://open.spotify.com/embed/playlist/{id}"))
         .call()
         .context("couldn't reach Spotify")?;

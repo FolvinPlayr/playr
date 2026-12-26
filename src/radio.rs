@@ -4,12 +4,13 @@
 //! which plays endless songs instead of one stream.
 
 use crate::app_state::Core;
+use crate::audio::connect;
 use crate::player::OnlineItem;
 use crate::{db, shazam, tags, util, youtube};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// The most radio slots Settings lets the page have.
 pub const MAX_SLOTS: usize = 100;
@@ -33,10 +34,9 @@ pub struct Station {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Kind {
-    /// An audio stream Playr reads itself (and so knows the titles of the songs on air).
+    /// An audio stream. Slots saved by older versions say "ffmpeg" for some of them.
+    #[serde(alias = "ffmpeg")]
     Stream { url: String },
-    /// One ffmpeg reads: HLS, old Shoutcast servers.
-    Ffmpeg { url: String },
     /// A live video (YouTube, a station's page): its stream is looked up with yt-dlp each time.
     Live,
     /// YouTube Music radio: songs, one after another, without end.
@@ -46,7 +46,7 @@ pub enum Kind {
 impl Station {
     pub fn kind_label(&self) -> &'static str {
         match &self.kind {
-            Kind::Stream { .. } | Kind::Ffmpeg { .. } => "Internet radio",
+            Kind::Stream { .. } => "Internet radio",
             Kind::Live if is_youtube(&self.link) => "YouTube live",
             Kind::Live => "Live stream",
             Kind::YouTube { .. } => "YouTube radio",
@@ -221,41 +221,19 @@ fn youtube_radio(link: &str, list: String, video: Option<String>, seed_name: Opt
     Ok(Station { link: link.to_string(), name, kind: Kind::YouTube { list, video }, image: first.thumbnail_large.clone(), art: None })
 }
 
-fn probe_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .user_agent("Playr/2 (internet radio)")
-        .build()
-        .into()
-}
-
 /// An HTTP link: a stream (Some), a playlist that leads to one (Some), or a web page (None).
 fn probe_http(url: &str, depth: u32) -> Result<Option<Station>> {
-    let resp = match probe_agent().get(url).header("Icy-MetaData", "1").call() {
-        Ok(r) => r,
-        // Old Shoutcast servers answer "ICY 200 OK", which isn't HTTP: ffmpeg reads those.
-        Err(e) if matches!(e, ureq::Error::Protocol(_)) => {
-            return Ok(Some(Station { link: url.to_string(), name: host(url), kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
-        }
-        Err(e) => bail!("couldn't reach that address ({e})"),
-    };
-    let status = resp.status().as_u16();
-    if status >= 400 {
-        bail!("the address answered HTTP {status}");
-    }
-    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    let ct = header("content-type").unwrap_or_default().to_lowercase();
-    let icy_name = header("icy-name").filter(|n| !matches!(n.to_lowercase().as_str(), "no name" | "unspecified name" | "unknown"));
+    let conn = connect(url, &[]).map_err(anyhow::Error::msg)?;
+    let ct = conn.content_type.as_str();
     let path = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
     let playlist = ct.contains("mpegurl") || ct.contains("scpls") || ct.contains("xspf") || [".m3u", ".m3u8", ".pls", ".xspf"].iter().any(|e| path.ends_with(e));
-    let name = icy_name.unwrap_or_else(|| host(url));
+    let name = conn.name.filter(|n| !matches!(n.to_lowercase().as_str(), "no name" | "unspecified name" | "unknown")).unwrap_or_else(|| host(url));
     if playlist {
-        let text = resp.into_body().with_config().limit(512 * 1024).read_to_string().context("couldn't read the playlist")?;
+        let mut text = Vec::new();
+        conn.body.take(512 * 1024).read_to_end(&mut text).context("couldn't read the playlist")?;
+        let text = String::from_utf8_lossy(&text);
         if text.contains("#EXT-X-") {
-            return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
+            return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Stream { url: url.to_string() }, image: None, art: None }));
         }
         let entries = playlist_entries(&text);
         if depth >= 2 {
@@ -269,12 +247,10 @@ fn probe_http(url: &str, depth: u32) -> Result<Option<Station>> {
         }
         bail!("none of the streams in that playlist answered");
     }
-    let audio = ct.starts_with("audio/") || ct.contains("ogg") || ct.contains("aac") || ct.contains("mpeg") || header("icy-metaint").is_some();
+    // An old Shoutcast server may not say what it sends, but names itself or its titles.
+    let audio = ["audio/", "ogg", "aac", "mpeg", "mp2t", "octet-stream"].iter().any(|t| ct.contains(t)) || conn.has_titles;
     if audio {
         return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Stream { url: url.to_string() }, image: None, art: None }));
-    }
-    if ct.contains("mp2t") || ct.contains("octet-stream") {
-        return Ok(Some(Station { link: url.to_string(), name, kind: Kind::Ffmpeg { url: url.to_string() }, image: None, art: None }));
     }
     Ok(None)
 }
@@ -299,14 +275,13 @@ fn playlist_entries(text: &str) -> Vec<String> {
     out
 }
 
-/// Where to read a station's sound right now: (address, whether ffmpeg reads it).
-pub fn stream_source(core: &Core, st: &Station) -> Result<(String, bool)> {
+/// The address of a station's sound right now.
+pub fn stream_source(core: &Core, st: &Station) -> Result<String> {
     match &st.kind {
-        Kind::Stream { url } => Ok((url.clone(), false)),
-        Kind::Ffmpeg { url } => Ok((url.clone(), true)),
+        Kind::Stream { url } => Ok(url.clone()),
         Kind::Live => {
             let dl = youtube::YtDlp::from_core(core)?;
-            Ok((youtube::live_stream_url(&dl, &st.link)?, true))
+            youtube::live_stream_url(&dl, &st.link)
         }
         Kind::YouTube { .. } => bail!("YouTube radio plays songs, not a stream"),
     }
@@ -338,12 +313,24 @@ pub fn identify(samples: &[f32], rate: u32, said: Option<&str>) -> Result<Identi
         Some(h) => h,
         None => {
             let said = said.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("Shazam doesn't know this one"))?;
-            let (artist, title) = said.split_once(" - ").unwrap_or(("", said));
-            (title.trim().to_string(), artist.trim().to_string(), "the station")
+            let (artist, title) = split_said(said);
+            (title.to_string(), artist.to_string(), "the station")
         }
     };
     let song = find_song(&artist, &title);
     Ok(Identified { title, artist, by, song })
+}
+
+/// What a station says it's playing, "Artist - Title", as (artist, title).
+fn split_said(said: &str) -> (&str, &str) {
+    let (artist, title) = said.split_once(" - ").unwrap_or(("", said));
+    (artist.trim(), title.trim())
+}
+
+/// The song a station says it's playing, on YouTube Music.
+pub fn find_on_air(said: &str) -> Option<OnlineItem> {
+    let (artist, title) = split_said(said);
+    find_song(artist, title)
 }
 
 /// The song on YouTube Music, when its first results include it by that artist.
@@ -364,6 +351,17 @@ fn find_song(artist: &str, title: &str) -> Option<OnlineItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Playr saved when some streams went through ffmpeg still loads.
+    #[test]
+    fn slots_from_older_versions() {
+        for kind in ["ffmpeg", "stream"] {
+            let kind: Kind = serde_json::from_str(&format!(r#"{{"type":"{kind}","url":"http://x/y"}}"#)).unwrap();
+            assert!(matches!(kind, Kind::Stream { url } if url == "http://x/y"));
+        }
+        let old = r#"{"mp3Quality":"v2","ffmpegPath":"C:/ffmpeg.exe"}"#;
+        assert_eq!(serde_json::from_str::<crate::settings::Settings>(old).unwrap().mp3_quality, "v2");
+    }
 
     #[test]
     fn youtube_links() {
@@ -408,18 +406,17 @@ mod tests {
 
     /// Plays a real station at volume 0 for a few seconds, then asks what's on:
     /// `cargo test live_radio_play -- --ignored --nocapture` (PLAYR_RADIO=<url> for another
-    /// station, PLAYR_RADIO_FFMPEG=1 to read it through ffmpeg).
+    /// station).
     #[test]
     #[ignore]
     fn live_radio_play() {
         use crate::audio::{AudioEvent, Engine, Source};
         let url = std::env::var("PLAYR_RADIO").unwrap_or_else(|_| "https://radio.outofbounds.live/listen/out_of_bounds/radio.mp3".into());
         let engine = Engine::new(|| {});
-        engine.set_ffmpeg(which::which("ffmpeg").ok());
         engine.set_volume(0.0);
         let t = std::time::Instant::now();
         // PLAYR_RADIO_LINK: any link, worked out the way a radio slot does (needs PLAYR_DATA_DIR).
-        let (url, ffmpeg) = match std::env::var("PLAYR_RADIO_LINK") {
+        let url = match std::env::var("PLAYR_RADIO_LINK") {
             Ok(link) => {
                 assert!(std::env::var_os("PLAYR_DATA_DIR").is_some(), "use a scratch profile");
                 let core = crate::app_state::Core::init().unwrap();
@@ -427,10 +424,10 @@ mod tests {
                 println!("{st:?} ({:.1} s)", t.elapsed().as_secs_f64());
                 stream_source(&core, &st).unwrap()
             }
-            Err(_) => (url, std::env::var_os("PLAYR_RADIO_FFMPEG").is_some()),
+            Err(_) => url,
         };
         let t = std::time::Instant::now();
-        let token = engine.load(Source::Live { url, headers: Vec::new(), ffmpeg }, 0.0, true);
+        let token = engine.load(Source::Live { url, headers: Vec::new() }, 0.0, true);
         while engine.recent_secs() < 12.0 && t.elapsed().as_secs() < 40 {
             for e in engine.drain_events() {
                 println!("{:.1} s: {e:?}", t.elapsed().as_secs_f64());

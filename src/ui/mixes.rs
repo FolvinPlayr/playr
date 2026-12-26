@@ -3,8 +3,8 @@
 //! slots aren't touched by it); a radio slot asks for a link the first time and keeps it until
 //! it's changed, and can have a picture of the user's own.
 //!
-//! Also here: the radio button (turns the last radio on and off) and "Identify Song", which
-//! recognises the song on air.
+//! Also here: the radio button (turns the last radio on and off), Save and ⋮ for the song a
+//! station says it's playing, and "Identify Song" for stations that don't say.
 
 use super::actions::{self, plural, Action};
 use super::dialogs::{Dialog, PromptKind};
@@ -16,7 +16,8 @@ use crate::mixes::{self, Mix, MixKind, Mixes};
 use crate::player::{Context, Ctx, Item, OnlineItem, Status};
 use crate::radio::{self, Identified, Station};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct MixesView {
@@ -26,6 +27,13 @@ pub struct MixesView {
     making: bool,
     /// Looking for a mix's new songs right now (its id).
     finding: Option<String>,
+    /// The songs mixes went on with when their pages were scrolled down (mix id → songs). The
+    /// mixes themselves stay as they are.
+    grown: HashMap<String, Vec<Item>>,
+    /// More songs for a mix's page are being looked for right now.
+    growing: bool,
+    /// None could be had then (wait before trying again).
+    grow_failed: Option<Instant>,
     stations: Vec<Option<Station>>,
     /// Radio slots whose new link is being checked.
     probing: HashSet<usize>,
@@ -35,6 +43,11 @@ pub struct MixesView {
     listening: bool,
     asking: bool,
     heard: Option<Identified>,
+    /// The song a station says it's playing, looked up on YouTube Music for Save and ⋮:
+    /// (what the station said, then the song — None inside when it isn't there).
+    on_air: Option<(String, Option<Option<OnlineItem>>)>,
+    /// Save was pressed while that was being looked up: the download opens once it's found.
+    save_on_air: bool,
 }
 
 impl MixesView {
@@ -80,6 +93,8 @@ pub fn remake(app: &mut App) {
                 }
             });
             app.mixes.data = Some(made);
+            app.mixes.grown.clear();
+            app.mixes.grow_failed = None;
             find_next(app);
         },
     );
@@ -123,6 +138,33 @@ pub fn find_again(app: &mut App, id: &str) {
         }
     }
     find_next(app);
+}
+
+/// More songs at the end of a mix's page, which was scrolled down to it: a mix goes on without
+/// end. When it's the one playing, they go on its queue too.
+fn grow(app: &mut App, id: String, on_page: Vec<Item>) {
+    let failed = app.mixes.grow_failed.is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+    let Some(made_at) = app.mixes.data.as_ref().map(|d| d.made_at).filter(|_| !app.mixes.growing && !failed) else { return };
+    app.mixes.growing = true;
+    let lib = app.lib.clone();
+    app.spawn_core(
+        move |core| {
+            // The page shows each song once.
+            let more = mixes::more(core, &lib, &id, &on_page).unwrap_or_default();
+            let more: Vec<Item> = more.into_iter().filter(|i| !on_page.contains(i)).collect();
+            (id, more)
+        },
+        move |app, (id, more)| {
+            app.mixes.growing = false;
+            app.mixes.grow_failed = more.is_empty().then(Instant::now);
+            // New mixes were made meanwhile: that one is gone.
+            if more.is_empty() || app.mixes.data.as_ref().is_none_or(|d| d.made_at != made_at) {
+                return;
+            }
+            app.player.mix_grew(&id, &more);
+            app.mixes.grown.entry(id).or_default().extend(more);
+        },
+    );
 }
 
 fn mix_ctx(mix: &Mix) -> Context {
@@ -170,12 +212,11 @@ impl Row {
 pub fn show(app: &mut App, ui: &mut Ui) {
     opened(app);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 14, top: 10, bottom: 0 }).show(ui, |ui| {
-        ui.label(RichText::new("Mixes n' Radio").size(24.0).strong());
-        ui.label(RichText::new("Mixes of your own music with new finds in between — and your radio stations.").color(theme::text_3()));
+        let area = ui.available_rect_before_wrap();
+        let title = ui.label(RichText::new("Mixes n' Radio").size(24.0).strong());
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add_enabled(!app.mixes.making, egui::Button::new("🎲  New mixes"));
-            if resp.on_hover_text("Pick other genres and bands and make new mixes. Your radio stations stay as they are.").clicked() {
+        let row = ui.horizontal(|ui| {
+            if ui.add_enabled(!app.mixes.making, egui::Button::new("🎲  New mixes")).clicked() {
                 app.actions.push(Action::MixesRemake);
             }
             let status = match &app.mixes.data {
@@ -191,23 +232,25 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.label(RichText::new(s).size(12.0).color(theme::text_3()));
             }
         });
+        let text = title.rect.union(row.response.rect);
+        widgets::header_viz(app, ui, text.right(), Rect::from_min_max(area.min, Pos2::new(area.right(), text.bottom())));
         ui.add_space(10.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("mixes-page").show(ui, |ui| {
             let data = app.mixes.data.clone();
             let lib = app.lib.clone();
             let loading = app.mixes.making || data.is_none();
-            heading(ui, Row::Genres, "GENRES", "The less of a genre you have, the more of its mix is new to you");
+            heading(ui, Row::Genres, "GENRES");
             match &data {
                 Some(d) if !d.genres.is_empty() => cards(ui, 4, |ui, i, w| match d.genres.get(i) {
                     Some(m) => mix_card(app, ui, m, w, Row::Genres),
                     None => blank_card(ui, w, "Give more of your songs a genre to get more of these"),
                 }),
                 _ if loading => waiting(ui),
-                _ if lib.tracks().is_empty() => note(ui, "Mixes are made from your songs — add a music folder in Settings first."),
+                _ if lib.tracks().is_empty() => note(ui, "Add a music folder in Settings first."),
                 _ => note(ui, "None of your songs have a genre yet. “Fill tags online” (right-click songs) can find them."),
             }
             ui.add_space(16.0);
-            heading(ui, Row::Bands, "BANDS", "Their songs you don't have yet, and bands their fans also like");
+            heading(ui, Row::Bands, "BANDS");
             match &data {
                 Some(d) if !d.bands.is_empty() => cards(ui, 4, |ui, i, w| {
                     if let Some(m) = d.bands.get(i) {
@@ -215,22 +258,21 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 }),
                 _ if loading => waiting(ui),
-                _ => note(ui, "Band mixes are made from the bands in your library."),
+                _ => note(ui, "No bands in your library yet."),
             }
             ui.add_space(16.0);
-            heading(ui, Row::Radio, "RADIO", "Any station's stream, a YouTube live stream or a YouTube radio");
+            heading(ui, Row::Radio, "RADIO");
             cards(ui, slot_count(app), |ui, i, w| radio_card(app, ui, i, w));
             ui.add_space(16.0);
         });
     });
 }
 
-fn heading(ui: &mut Ui, row: Row, title: &str, hint: &str) {
+fn heading(ui: &mut Ui, row: Row, title: &str) {
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, row.color());
         ui.label(RichText::new(title).size(10.5).strong().color(theme::text_3()));
-        ui.label(RichText::new(hint).size(11.5).color(theme::text_3()));
     });
     ui.add_space(6.0);
 }
@@ -417,7 +459,7 @@ fn mix_menu(app: &mut App, ui: &mut Ui, mix: &Mix) {
         ui.close();
     }
     ui.separator();
-    if ui.button("💾  Save as a custom mix…").on_hover_text("Keep these songs as one of your own mixes in the sidebar").clicked() {
+    if ui.button("💾  Save as a custom mix…").clicked() {
         app.actions.push(Action::MineNew(mix.items.iter().filter(|i| !i.is_station()).cloned().collect()));
         ui.close();
     }
@@ -446,32 +488,55 @@ pub fn show_mix(app: &mut App, ui: &mut Ui, id: &str) {
     let salt = id.bytes().fold(7i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64));
     app.my_view.open(-(salt.unsigned_abs() as i64 % i64::MAX) - 1);
     let lib = app.lib.clone();
-    let names = std::collections::HashMap::new();
-    let shown: Vec<mylist::Shown> = mix.items.iter().map(|i| mylist::shown_named(&lib, &names, i)).collect();
-    let rows: Vec<usize> = (0..mix.items.len()).collect();
+    let names = HashMap::new();
+    // Its songs, and the ones it went on with as the page was scrolled down.
+    let mut items = mix.items.clone();
+    if let Some(grown) = app.mixes.grown.get(id) {
+        items.extend(grown.iter().filter(|i| !mix.items.contains(i)).cloned());
+    }
+    let shown: Vec<mylist::Shown> = items.iter().map(|i| mylist::shown_named(&lib, &names, i)).collect();
+    let rows: Vec<usize> = (0..items.len()).collect();
     let ctx = mix_ctx(&mix);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 14, top: 10, bottom: 0 }).show(ui, |ui| {
-        mix_header(app, ui, &mix, &shown, &ctx);
+        mix_header(app, ui, &mix, &items, &shown, &ctx);
         ui.add_space(8.0);
-        if mix.items.is_empty() {
+        if items.is_empty() {
             ui.label(RichText::new("No songs in this one.").color(theme::text_3()));
             return;
         }
-        mylist::list(app, ui, &mix.items, None, &shown, &rows, &ctx);
+        let area = ui.available_rect_before_wrap();
+        let at_end = mylist::list(app, ui, |app| &mut app.my_view.table, &items, &shown, &rows, &ctx);
+        if at_end && !mix.finding {
+            grow(app, mix.id(), items);
+            if app.mixes.growing {
+                let spot = Rect::from_center_size(area.center_bottom() - Vec2::new(0.0, 18.0), Vec2::splat(18.0));
+                ui.put(spot, egui::Spinner::new().size(18.0));
+            }
+        }
     });
 }
 
-fn mix_header(app: &mut App, ui: &mut Ui, mix: &Mix, shown: &[mylist::Shown], ctx: &Context) {
+/// `items` are the songs on its page (more than the mix's own once it was scrolled down), `shown`
+/// their rows.
+fn mix_header(app: &mut App, ui: &mut Ui, mix: &Mix, items: &[Item], shown: &[mylist::Shown], ctx: &Context) {
     let accent = theme::accent(&app.settings.accent);
     let lib = app.lib.clone();
     let duration: f64 = shown.iter().filter_map(|s| s.duration).sum();
-    let streamed = mylist::missing_online(&lib, &mix.items);
+    let streamed = mylist::missing_online(&lib, items);
     let m = mix.clone();
     let round = mix.kind == MixKind::Band;
+    let playing = mylist::playing_art(app, items, shown);
     widgets::page_header(
         app,
         ui,
-        move |app, ui, rect, _| if round { band_art(app, ui, &m, rect) } else { mix_art(app, ui, &m, rect, theme::radius()) },
+        move |app, ui, rect, _| match playing {
+            Some(key) => {
+                let radius = if round { (rect.width() / 2.0).min(255.0) as u8 } else { theme::radius() };
+                widgets::playing_picture(app, ui, key, rect, &m.name, radius);
+            }
+            None if round => band_art(app, ui, &m, rect),
+            None => mix_art(app, ui, &m, rect, theme::radius()),
+        },
         |app, ui| {
         let (kicker, row) = if mix.kind == MixKind::Genre { ("GENRE MIX", Row::Genres) } else { ("BAND MIX", Row::Bands) };
         ui.horizontal(|ui| ui.label(RichText::new(kicker).size(10.5).color(row.color()).strong()));
@@ -479,11 +544,14 @@ fn mix_header(app: &mut App, ui: &mut Ui, mix: &Mix, shown: &[mylist::Shown], ct
         let new = mix.new_ids.len();
         let yours = mix.items.len() - new.min(mix.items.len());
         let what = if mix.kind == MixKind::Genre { "songs of this genre" } else { "songs by them" };
-        let mut line = format!("{}  ·  {}  ·  {yours} of your {} {what}", plural(mix.items.len(), "song"), fmt_long(duration), mix.saved);
+        // Short, so the visualizer fits beside it; the whole story is in the tooltip.
+        let line = format!("Endless  ·  {yours} yours  ·  {new} new to start with");
+        let mut tip = format!("Starts with {yours} of your {} {what}", mix.saved);
         if new > 0 {
-            line += &format!("  ·  {new} new from YouTube Music");
+            tip += &format!(" and {new} new from YouTube Music");
         }
-        ui.label(RichText::new(line).color(theme::text_2()));
+        tip += &format!(", then goes on without end: scroll down for more, or let it play.\nHere so far: {}, {}", plural(items.len(), "song"), fmt_long(duration));
+        ui.label(RichText::new(line).color(theme::text_2())).on_hover_text(tip);
         if mix.finding {
             ui.horizontal(|ui| {
                 widgets::spinner(ui, 12.0);
@@ -499,19 +567,19 @@ fn mix_header(app: &mut App, ui: &mut Ui, mix: &Mix, shown: &[mylist::Shown], ct
         }
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let items = playable(app, mix);
-            let enabled = !items.is_empty();
+            let songs = mylist::play_items(&lib, items);
+            let enabled = !songs.is_empty();
             if ui.add_enabled(enabled, egui::Button::new(RichText::new("▶  Play").color(Color32::WHITE).strong()).fill(accent.main)).clicked() {
-                app.actions.push(Action::PlayItems { items: items.clone(), start: None, shuffle: Some(false), ctx: Some(ctx.clone()) });
+                app.actions.push(Action::PlayItems { items: songs.clone(), start: None, shuffle: Some(false), ctx: Some(ctx.clone()) });
             }
             if ui.add_enabled(enabled, egui::Button::new("🔀  Shuffle")).clicked() {
-                app.actions.push(Action::PlayItems { items, start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
+                app.actions.push(Action::PlayItems { items: songs, start: None, shuffle: Some(true), ctx: Some(ctx.clone()) });
             }
-            if !streamed.is_empty() && ui.button(format!("⬇  Download {}", plural(streamed.len(), "song"))).on_hover_text("Save the online songs you don't have yet").clicked() {
+            if !streamed.is_empty() && ui.button(format!("⬇  {} missing", streamed.len())).on_hover_text("Download the online songs you don't have yet").clicked() {
                 app.actions.push(Action::YtDownload { label: mix.title(), items: streamed.clone() });
             }
-            if ui.button("💾  Save as a custom mix…").on_hover_text("Keep these songs as one of your own mixes in the sidebar").clicked() {
-                app.actions.push(Action::MineNew(mix.items.clone()));
+            if ui.button("💾  Save…").on_hover_text("Save the songs here as a custom mix").clicked() {
+                app.actions.push(Action::MineNew(items.to_vec()));
             }
         });
     });
@@ -607,7 +675,7 @@ fn radio_card(app: &mut App, ui: &mut Ui, slot: usize, w: f32) {
     if playing && !app.player.buffering() {
         // The station on air: the visualizer plays over its picture (dimmed so it shows).
         ui.painter().rect_filled(art, theme::radius(), Color32::from_black_alpha(120));
-        super::viz::draw(app, ui, art.shrink(10.0));
+        super::viz::draw(app, ui, art, super::vizgl::Place::Radio);
     }
     if live {
         ui.painter().rect_stroke(art, theme::radius(), (2.0, accent.main), egui::StrokeKind::Inside);
@@ -660,11 +728,11 @@ fn radio_card(app: &mut App, ui: &mut Ui, slot: usize, w: f32) {
         }
         ui.separator();
         let label = if st.art.is_some() { "🖼  Change custom artwork…" } else { "🖼  Add custom artwork…" };
-        if ui.button(label).on_hover_text("Show a picture of your own on this radio").clicked() {
+        if ui.button(label).clicked() {
             app.actions.push(Action::RadioArt(slot));
             ui.close();
         }
-        if st.art.is_some() && ui.button("↺  Remove custom artwork").on_hover_text("Back to the station's own picture").clicked() {
+        if st.art.is_some() && ui.button("↺  Remove custom artwork").clicked() {
             app.actions.push(Action::RadioArtRemove(slot));
             ui.close();
         }
@@ -709,7 +777,7 @@ pub fn edit_slot(app: &mut App, slot: usize) {
         "Radio link",
         current,
         String::new(),
-        "A station's stream (…/radio.mp3, .aac, .m3u, .pls, .m3u8), a YouTube live stream or a YouTube radio / mix link.",
+        "A station's stream, a YouTube live stream or a YouTube radio / mix link.",
         "Save",
         PromptKind::RadioLink(slot),
     ));
@@ -859,7 +927,7 @@ pub fn radio_button(app: &mut App, ui: &mut Ui) {
         format!("Turn the radio off{back}")
     } else {
         match app.player.last_radio() {
-            Some(st) => format!("Turn on {} (your queue waits until you turn it off)", st.name),
+            Some(st) => format!("Turn on {}", st.name),
             None => "Radio: add a station on the Mixes n' Radio page".to_string(),
         }
     };
@@ -870,7 +938,8 @@ pub fn radio_button(app: &mut App, ui: &mut Ui) {
 
 pub const IDENTIFY: (&str, &str) = ("🎵", "Identify Song");
 
-/// "Identify Song", after the playing station's name in the player bar and the mini player.
+/// "Identify Song", after the playing station's name in the player bar and the mini player,
+/// for stations that don't say what they're playing.
 pub fn identify_chip(app: &mut App, ui: &mut Ui) {
     if app.mixes.listening || app.mixes.asking {
         widgets::spinner(ui, 11.0);
@@ -879,9 +948,107 @@ pub fn identify_chip(app: &mut App, ui: &mut Ui) {
         return;
     }
     let accent = theme::accent(&app.settings.accent);
-    if widgets::chip(ui, IDENTIFY, "Listens for a few seconds, then asks Shazam what's playing", Some(accent)).clicked() {
+    if widgets::chip(ui, IDENTIFY, "Ask Shazam what's playing", Some(accent)).clicked() {
         app.actions.push(Action::RadioIdentify);
     }
+}
+
+/// The song on air, as far as it's been looked up on YouTube Music.
+#[derive(Clone)]
+enum OnAir {
+    Looking,
+    Found(OnlineItem),
+    Missing,
+}
+
+/// None until Save or ⋮ asks for it.
+fn on_air_state(app: &App, said: &str) -> Option<OnAir> {
+    match &app.mixes.on_air {
+        Some((s, found)) if s == said => Some(match found {
+            None => OnAir::Looking,
+            Some(Some(o)) => OnAir::Found(o.clone()),
+            Some(None) => OnAir::Missing,
+        }),
+        _ => None,
+    }
+}
+
+fn look_up_on_air(app: &mut App, said: &str) {
+    app.mixes.on_air = Some((said.to_string(), None));
+    app.mixes.save_on_air = false;
+    let asked = said.to_string();
+    app.spawn(
+        {
+            let asked = asked.clone();
+            move || radio::find_on_air(&asked)
+        },
+        move |app, song| {
+            // The station has moved on to another song meanwhile.
+            let Some((said, found)) = &mut app.mixes.on_air else { return };
+            if *said != asked {
+                return;
+            }
+            *found = Some(song.clone());
+            if std::mem::take(&mut app.mixes.save_on_air) {
+                match song {
+                    Some(o) => app.actions.push(Action::Download(o)),
+                    None => not_on_youtube(app, &asked),
+                }
+            }
+        },
+    );
+}
+
+/// Save pressed for a song YouTube Music doesn't have under that name: the search opens with
+/// it, to look for it another way.
+fn not_on_youtube(app: &mut App, said: &str) {
+    app.toasts.info(format!("Couldn't find “{said}” on YouTube Music — try searching for it"));
+    search_for(app, said);
+}
+
+fn search_for(app: &mut App, said: &str) {
+    app.search.query = said.replace(" - ", " ").trim().to_string();
+    app.search.open = true;
+    app.search.focus = true;
+}
+
+/// Save and ⋮ for the song a station says it's playing (`said`, "Artist - Title"). It's looked
+/// up on YouTube Music the first time either is pressed.
+pub fn on_air_chips(app: &mut App, ui: &mut Ui, said: &str) {
+    let state = on_air_state(app, said);
+    if matches!(state, Some(OnAir::Looking)) && app.mixes.save_on_air {
+        widgets::spinner(ui, 11.0);
+    } else if widgets::chip(ui, super::playerbar::SAVE, "Save this song to a folder", None).clicked() {
+        match state.clone() {
+            Some(OnAir::Found(o)) => app.actions.push(Action::Download(o)),
+            Some(OnAir::Missing) => not_on_youtube(app, said),
+            Some(OnAir::Looking) => app.mixes.save_on_air = true,
+            None => {
+                look_up_on_air(app, said);
+                app.mixes.save_on_air = true;
+            }
+        }
+    }
+    let more = widgets::chip(ui, super::playerbar::MORE, "Add to a playlist, copy its link", None);
+    if more.clicked() && state.is_none() {
+        look_up_on_air(app, said);
+    }
+    egui::Popup::menu(&more).show(|ui| match on_air_state(app, said) {
+        Some(OnAir::Found(o)) => super::playerbar::song_menu(app, ui, &o),
+        Some(OnAir::Missing) => {
+            ui.label(RichText::new("It isn't on YouTube Music under that name.").size(12.0).color(theme::text_3()));
+            if ui.button("🔍  Search for it").clicked() {
+                search_for(app, said);
+                ui.close();
+            }
+        }
+        _ => {
+            ui.horizontal(|ui| {
+                widgets::spinner(ui, 12.0);
+                ui.label(RichText::new("Finding it on YouTube Music…").size(12.0).color(theme::text_3()));
+            });
+        }
+    });
 }
 
 pub fn identify(app: &mut App) {
@@ -956,7 +1123,7 @@ pub fn heard_window(app: &mut App, ctx: &egui::Context) {
             match &h.song {
                 Some(o) => {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong()).fill(accent.main)).on_hover_text("Save it to your music folder with yt-dlp").clicked() {
+                        if ui.add(egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong()).fill(accent.main)).clicked() {
                             download_now(app, o.clone());
                         }
                         ui.menu_button("＋  Add to playlist", |ui| add_menu(app, ui, o));
@@ -982,7 +1149,7 @@ pub fn heard_window(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Your custom mixes and your own YouTube playlists, to put the song on.
-fn add_menu(app: &mut App, ui: &mut Ui, o: &OnlineItem) {
+pub(super) fn add_menu(app: &mut App, ui: &mut Ui, o: &OnlineItem) {
     let lib = app.lib.clone();
     let item = Item::Online(o.clone());
     let mut any = false;
@@ -1019,7 +1186,7 @@ fn add_menu(app: &mut App, ui: &mut Ui, o: &OnlineItem) {
 /// the first time, the download dialog asks where.
 fn download_now(app: &mut App, o: OnlineItem) {
     if !app.has_ytdlp {
-        app.toasts.error("Downloading needs yt-dlp — see Settings → Tools.");
+        super::install::open(app, Some("Downloading from YouTube needs yt-dlp."));
         return;
     }
     let Some(folder) = app.settings.download_folder.clone().or_else(|| app.settings.library_folders.first().cloned()) else {

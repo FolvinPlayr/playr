@@ -97,7 +97,7 @@ impl Session {
             body["context"]["user"] = json!({ "onBehalfOfUser": page });
         }
         let sep = if endpoint.contains('?') { '&' } else { '?' };
-        let mut resp = youtube::agent()
+        let mut resp = crate::net::agent()
             .post(&format!("{API}/{endpoint}{sep}prettyPrint=false"))
             .header("Origin", ORIGIN)
             .header("X-Origin", ORIGIN)

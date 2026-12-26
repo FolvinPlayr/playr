@@ -40,10 +40,14 @@ struct Inner {
 pub struct HttpSource {
     inner: Arc<Inner>,
     pos: u64,
+    /// Stops the download when the last reader is gone.
+    readers: Arc<Readers>,
 }
 
+struct Readers(Arc<Inner>);
+
 fn fetch(info: &StreamInfo, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>), String> {
-    let agent = crate::youtube::agent();
+    let agent = crate::net::agent();
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -104,7 +108,12 @@ impl HttpSource {
             .name("stream-fetch".into())
             .spawn(move || download(worker))
             .map_err(|e| e.to_string())?;
-        Ok(HttpSource { inner, pos: 0 })
+        Ok(HttpSource { readers: Arc::new(Readers(inner.clone())), inner, pos: 0 })
+    }
+
+    /// Another reader of the same download, at its start.
+    pub fn again(&self) -> HttpSource {
+        HttpSource { inner: self.inner.clone(), pos: 0, readers: self.readers.clone() }
     }
 }
 
@@ -141,10 +150,10 @@ fn download(inner: Arc<Inner>) {
     }
 }
 
-impl Drop for HttpSource {
+impl Drop for Readers {
     fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        self.inner.cv.notify_all();
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.cv.notify_all();
     }
 }
 

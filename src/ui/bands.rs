@@ -36,7 +36,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let lib = app.lib.clone();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 14, top: 10, bottom: 0 }).show(ui, |ui| {
         ui.label(RichText::new("Bands").size(24.0).strong());
-        ui.label(RichText::new("Pick a band to shuffle just their songs — or mix a few bands together.").color(theme::text_3()));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let resp = ui.add(egui::TextEdit::singleline(&mut app.bands_view.filter).hint_text("🔍 Find a band…").desired_width(220.0));
@@ -58,7 +57,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
             let mix_label = if app.bands_view.mixing { "✓ Done" } else { "🔀 Mix bands" };
             let mix = if app.bands_view.mixing { egui::Button::new(RichText::new(mix_label).color(Color32::WHITE)).fill(accent.main) } else { egui::Button::new(mix_label) };
-            if ui.add(mix).on_hover_text("Pick several bands and shuffle them together").clicked() {
+            if ui.add(mix).clicked() {
                 app.bands_view.mixing = !app.bands_view.mixing;
                 app.bands_view.picked.clear();
             }
@@ -114,10 +113,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(if lib.bands.is_empty() { "No bands yet" } else { "No band matches" }).size(16.0));
-                ui.label(
-                    RichText::new(if lib.bands.is_empty() { "Bands come from file names like “ALESTORM chomp chomp.mp3”." } else { "Try a different spelling." })
-                        .color(theme::text_3()),
-                );
+                if lib.bands.is_empty() {
+                    ui.label(RichText::new("Bands come from file names like “ALESTORM chomp chomp.mp3”.").color(theme::text_3()));
+                }
             });
             return;
         }
@@ -286,7 +284,7 @@ fn merge_suggestions(app: &mut App, ui: &mut Ui) {
     widgets::card(ui, theme::surface(), 6, 10, |ui| {
         ui.label(RichText::new(format!("✨ {} that look like typos", plural(list.len(), "band name"))).strong());
         ui.label(
-            RichText::new("Merging shows the songs under one band. Your files are not renamed, and you can undo it in Settings.")
+            RichText::new("Files aren't renamed, and you can undo it in Settings.")
                 .color(theme::text_3())
                 .size(12.0),
         );

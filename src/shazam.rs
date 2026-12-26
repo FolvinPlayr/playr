@@ -288,7 +288,7 @@ fn identify(sig: &[u8], samples: usize) -> Result<Option<Heard>> {
         "geolocation": {},
     });
     let url = format!("https://amp.shazam.com/discovery/v5/en/US/iphone/-/tag/{}/{}", uuid(), uuid());
-    let mut req = crate::youtube::agent()
+    let mut req = crate::net::agent()
         .post(&url)
         .header("X-Shazam-Platform", "IPHONE")
         .header("X-Shazam-AppVersion", "14.1.0")

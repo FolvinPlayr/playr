@@ -5,6 +5,7 @@ mod actions;
 mod bands;
 mod dialogs;
 mod images;
+mod install;
 mod keys;
 mod lyrics;
 mod media_keys;
@@ -16,13 +17,13 @@ mod queue;
 mod search;
 mod settings_view;
 mod sidebar;
-mod skin;
 mod songs;
 mod stats_view;
 mod theme;
 mod toasts;
 mod tracklist;
 mod viz;
+mod vizgl;
 mod widgets;
 mod ytdialogs;
 mod ytlist;
@@ -30,7 +31,8 @@ mod ytlist;
 pub use actions::Action;
 
 use crate::app_state::Core;
-use crate::jobs::Job;
+use crate::events::Event;
+use crate::jobs::{Job, JobStatus};
 use crate::model::Library;
 use crate::player::{Player, Status};
 use crate::settings::Settings;
@@ -89,6 +91,8 @@ pub struct UiPrefs {
     pub col_widths: HashMap<String, f32>,
     /// Sidebar sections the user folded away ("library", "folders", "mine", "youtube").
     pub folded: HashSet<String>,
+    /// Long Settings sections the user unfolded ("merged", "shortcuts"); they start folded.
+    pub settings_open: HashSet<String>,
     /// Showing the mini player instead of the full window.
     pub mini: bool,
     pub mini_width: f32,
@@ -106,7 +110,7 @@ impl Default for UiPrefs {
             queue_open: false,
             queue_lyrics: false,
             viz_open: false,
-            viz_mode: "bars".into(),
+            viz_mode: "ink".into(),
             sorts: HashMap::new(),
             band_sort: "name".into(),
             card_size: 150.0,
@@ -119,6 +123,7 @@ impl Default for UiPrefs {
             col_weights: HashMap::new(),
             col_widths: HashMap::new(),
             folded: HashSet::new(),
+            settings_open: HashSet::new(),
             mini: false,
             mini_width: mini::DEFAULT_WIDTH,
             mini_queue: false,
@@ -157,6 +162,8 @@ pub struct App {
     pub toasts: toasts::Toasts,
     pub jobs: Vec<Job>,
     pub jobs_open: bool,
+    /// Where the Downloads & tasks button was drawn: its window opens beside it.
+    pub jobs_anchor: Option<egui::Rect>,
     pub viz: viz::Viz,
     /// The visualizer was drawn this frame (it only is on list pages and in the mini player).
     pub viz_drawn: bool,
@@ -181,12 +188,12 @@ pub struct App {
     /// YouTube playlists songs are being added to right now (how many drops are still going).
     pub yt_adding: HashMap<i64, usize>,
     pub scanning: bool,
-    pub scan_progress: Option<(u64, u64)>,
+    pub scan_progress: Option<(usize, usize)>,
     pub has_ytdlp: bool,
-    pub has_ffmpeg: bool,
+    pub has_deno: bool,
     title: String,
     prefs_dirty: bool,
-    applied_style: (String, String, f64),
+    applied_style: (String, f64),
 }
 
 impl App {
@@ -212,7 +219,7 @@ impl App {
         );
         theme::install_fonts(&ctx, need_cjk as u8);
         let settings = core.settings.read().clone();
-        theme::apply(&ctx, &settings.accent, &settings.skin);
+        theme::apply(&ctx, &settings.accent);
         ctx.set_zoom_factor(settings.ui_zoom.clamp(0.6, 2.5) as f32);
 
         let lib = Arc::new(Library::new(snap));
@@ -230,10 +237,7 @@ impl App {
         let route = if lib.tracks().is_empty() && settings.library_folders.is_empty() {
             Route::Settings
         } else {
-            match prefs.route.clone() {
-                Some(r @ (Route::Songs | Route::Bands | Route::Band(_) | Route::Playlist(_) | Route::Stats | Route::Settings | Route::YtPlaylist(_) | Route::MyPlaylist(_) | Route::Mixes | Route::Mix(_))) => r,
-                None => Route::Bands,
-            }
+            prefs.route.clone().unwrap_or(Route::Bands)
         };
         let (tasks_tx, tasks_rx) = mpsc::channel();
         let mixes = mixes::MixesView::new(&core);
@@ -263,6 +267,7 @@ impl App {
             dialogs: dialogs::Dialogs::default(),
             toasts: toasts::Toasts::default(),
             jobs_open: false,
+            jobs_anchor: None,
             viz: viz::Viz::default(),
             viz_drawn: false,
             bar: playerbar::Bar::default(),
@@ -279,10 +284,10 @@ impl App {
             scanning: false,
             scan_progress: None,
             has_ytdlp: tools.ytdlp.is_some(),
-            has_ffmpeg: tools.ffmpeg.is_some(),
+            has_deno: tools.deno.is_some(),
             title: String::new(),
             prefs_dirty: false,
-            applied_style: (settings.accent.clone(), settings.skin.clone(), settings.ui_zoom),
+            applied_style: (settings.accent.clone(), settings.ui_zoom),
         };
         app.go(route);
         app.back_stack.clear();
@@ -362,14 +367,23 @@ impl App {
         self.prefs_dirty = true;
     }
 
-    pub fn update_settings(&mut self, patch: serde_json::Value) {
-        self.run(move |core| api::update_settings(core, patch), |app, s| app.set_settings(s));
+    /// Changes the settings in the background (and saves them).
+    pub fn update_settings(&mut self, change: impl FnOnce(&mut Settings) + Send + 'static) {
+        self.update_settings_then(change, |_| {});
+    }
+
+    /// Like `update_settings`, then runs `then` once the change is made.
+    pub fn update_settings_then(&mut self, change: impl FnOnce(&mut Settings) + Send + 'static, then: impl FnOnce(&mut App) + Send + 'static) {
+        self.run(move |core| api::update_settings(core, change), |app, s| {
+            app.set_settings(s);
+            then(app);
+        });
     }
 
     pub fn set_settings(&mut self, s: Settings) {
-        let style = (s.accent.clone(), s.skin.clone(), s.ui_zoom);
+        let style = (s.accent.clone(), s.ui_zoom);
         if style != self.applied_style {
-            theme::apply(&self.ctx, &s.accent, &s.skin);
+            theme::apply(&self.ctx, &s.accent);
             self.ctx.set_zoom_factor(s.ui_zoom.clamp(0.6, 2.5) as f32);
             self.applied_style = style;
         }
@@ -387,58 +401,44 @@ impl App {
     fn handle_core_events(&mut self) {
         let mut library = false;
         let mut stats = false;
-        for (name, payload) in self.core.events.drain() {
-            match name.as_str() {
-                "library-updated" => library = true,
-                "stats-updated" => stats = true,
-                "scan-state" => {
-                    self.scanning = payload.as_bool().unwrap_or(false);
-                    if !self.scanning {
+        for event in self.core.events.drain() {
+            match event {
+                Event::LibraryUpdated => library = true,
+                Event::StatsUpdated => stats = true,
+                Event::ScanState(on) => {
+                    self.scanning = on;
+                    if !on {
                         self.scan_progress = None;
                     }
                 }
-                "scan-progress" => {
-                    let done = payload["done"].as_u64().unwrap_or(0);
-                    let total = payload["total"].as_u64().unwrap_or(0);
-                    self.scan_progress = Some((done, total));
-                }
-                "scan-report" => {
-                    let added = payload["added"].as_u64().unwrap_or(0);
-                    let removed = payload["removed"].as_u64().unwrap_or(0);
-                    if added > 0 || removed > 0 {
-                        let mut parts = Vec::new();
-                        if added > 0 {
-                            parts.push(format!("{added} new"));
-                        }
-                        if removed > 0 {
-                            parts.push(format!("{removed} removed"));
-                        }
+                Event::ScanProgress { done, total } => self.scan_progress = Some((done, total)),
+                Event::ScanReport(r) => {
+                    let mut parts = Vec::new();
+                    if r.added > 0 {
+                        parts.push(format!("{} new", r.added));
+                    }
+                    if r.removed > 0 {
+                        parts.push(format!("{} removed", r.removed));
+                    }
+                    if !parts.is_empty() {
                         self.toasts.info(format!("Library updated: {}", parts.join(", ")));
                     }
                 }
-                "toast" => {
-                    let msg = payload["message"].as_str().unwrap_or("").to_string();
-                    if payload["kind"].as_str() == Some("error") {
-                        self.toasts.error(msg);
-                    } else {
-                        self.toasts.info(msg);
-                    }
-                }
-                "jobs-updated" => {
-                    let jobs: Vec<Job> = serde_json::from_value(payload).unwrap_or_default();
+                Event::Toast { error: true, message } => self.toasts.error(message),
+                Event::Toast { error: false, message } => self.toasts.info(message),
+                Event::JobsUpdated(jobs) => {
                     for j in &jobs {
-                        let was = self.jobs.iter().find(|o| o.id == j.id).map(|o| o.status.clone());
-                        if was.as_deref() == Some("running") && j.status != "running" {
-                            if j.status == "done" {
-                                self.toasts.success(format!("{} — {}", j.title, j.message));
-                            } else if j.status == "error" {
-                                self.toasts.error(format!("{}: {}", j.title, j.message));
+                        let was = self.jobs.iter().find(|o| o.id == j.id).map(|o| o.status);
+                        if was == Some(JobStatus::Running) {
+                            match j.status {
+                                JobStatus::Done => self.toasts.success(format!("{} — {}", j.title, j.message)),
+                                JobStatus::Failed => self.toasts.error(format!("{}: {}", j.title, j.message)),
+                                JobStatus::Running | JobStatus::Cancelled => {}
                             }
                         }
                     }
                     self.jobs = jobs;
                 }
-                _ => {}
             }
         }
         if library {
@@ -446,10 +446,8 @@ impl App {
         } else if stats {
             self.reload_library(true);
         }
-        if library || stats {
-            if self.route == Route::Stats {
-                stats_view::load(self);
-            }
+        if (library || stats) && self.route == Route::Stats {
+            stats_view::load(self);
         }
     }
 
@@ -481,6 +479,8 @@ impl App {
                     1000
                 }
             }
+            // At the end of a mix, asking for more songs again now and then.
+            _ if self.player.waiting_for_more() => 1000,
             _ => 0,
         };
         if ms > 0 {
@@ -520,10 +520,10 @@ impl eframe::App for App {
         if self.prefs.mini {
             mini::show(self, ui);
         } else {
-            let (bar, bar_gaps) = playerbar::show(self, ui);
-            let mut panels = skin::Frame { bar: Some(bar), bar_gaps, sidebar: Some(sidebar::show(self, ui)), queue: None };
+            playerbar::show(self, ui);
+            sidebar::show(self, ui);
             if self.prefs.queue_open {
-                panels.queue = Some(queue::show(self, ui));
+                queue::show(self, ui);
             } else {
                 // Closed in the middle of moving a song: that's over.
                 self.queue_drag = None;
@@ -544,7 +544,6 @@ impl eframe::App for App {
                         Route::Mix(id) => mixes::show_mix(self, ui, &id),
                     }
                 });
-            skin::decorate(ui, panels);
             search::results_popup(self, &ctx);
             queue::song_drag_ghost(self, &ctx);
         }
@@ -571,7 +570,10 @@ impl eframe::App for App {
         self.schedule_repaint();
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.viz.free(gl);
+        }
         self.player.shutdown();
         if let Ok(json) = serde_json::to_string(&self.prefs) {
             let _ = db::kv_set(&self.core.db.lock(), "ui", &json);

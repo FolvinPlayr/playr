@@ -1,10 +1,9 @@
 //! Left side: library, folder playlists, custom mixes and YouTube playlists (each can be folded
-//! away), settings. Songs carried from a list drop onto custom mixes and onto your playlists on
-//! YouTube.
+//! away), settings and downloads. Songs carried from a list drop onto custom mixes and onto your
+//! playlists on YouTube.
 
 use super::actions::{self, Action};
 use super::images::ImgKey;
-use super::skin;
 use super::theme;
 use super::widgets;
 use super::{App, Route};
@@ -27,7 +26,7 @@ fn heading(app: &mut App, ui: &mut Ui, key: &str, label: &str, count: Option<usi
             ui.painter().text(Pos2::new(rect.left() + 5.0, rect.center().y), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), color);
         }
         ui.painter().text(Pos2::new(rect.left() + plus_w, rect.center().y), Align2::LEFT_CENTER, label, font, color);
-        let toggle = resp.on_hover_text(if open { "Click to hide" } else { "Click to show" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        let toggle = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match (open, count) {
             (true, _) => right(app, ui),
             (false, Some(n)) => {
@@ -64,11 +63,33 @@ fn nav(app: &mut App, ui: &mut Ui, icon: &str, label: &str, count: Option<usize>
     }
 }
 
+/// Downloads & tasks, right of Settings: a tray (unlike the ⬇ of Save), with a count while
+/// something runs.
+fn jobs_button(app: &mut App, ui: &mut Ui) {
+    let accent = theme::accent(&app.settings.accent);
+    let running = app.jobs.iter().filter(|j| j.status == crate::jobs::JobStatus::Running).count();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    row_bg(ui, rect, app.jobs_open, resp.hovered());
+    let color = if running > 0 || app.jobs_open { accent.text } else { theme::text_3() };
+    let galley = ui.painter().layout_no_wrap("📥".into(), FontId::proportional(14.0), color);
+    widgets::paint_ink_centered(ui, galley, rect.center(), color);
+    if running > 0 {
+        let c = rect.right_top() + Vec2::new(-6.0, 6.0);
+        ui.painter().circle_filled(c, 6.0, accent.main);
+        ui.painter().text(c, Align2::CENTER_CENTER, running.min(9).to_string(), FontId::proportional(8.5), egui::Color32::WHITE);
+    }
+    let tip = match running {
+        0 => "Downloads & tasks".to_string(),
+        n => format!("Downloads & tasks — {n} running"),
+    };
+    if resp.on_hover_text(tip).clicked() {
+        app.jobs_open = !app.jobs_open;
+    }
+    app.jobs_anchor = Some(rect);
+}
+
 /// Background of a nav item or playlist row: picked, hovered or neither.
 fn row_bg(ui: &Ui, rect: egui::Rect, active: bool, hovered: bool) {
-    if (active || hovered) && skin::button(ui.painter(), rect, active) {
-        return;
-    }
     if active {
         ui.painter().rect_filled(rect, 5, theme::surface_3());
     } else if hovered {
@@ -105,18 +126,15 @@ fn drop_target(app: &mut App, ui: &Ui, rect: Rect, ok: bool, what: String) -> bo
     ok && ui.input(|i| i.pointer.any_released())
 }
 
-/// Returns the panel's area.
-pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
+pub fn show(app: &mut App, ui: &mut Ui) {
     let lib = app.lib.clone();
     let radius = theme::radius();
-    let margin = egui::Margin::same(10 + skin::pad());
     egui::Panel::left("sidebar")
         .resizable(true)
         .default_size(app.prefs.sidebar_width)
         .size_range(170.0..=380.0)
-        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(margin))
+        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(10))
         .show(ui, |ui| {
-            skin::panel_board(ui, margin);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("♫").size(20.0).color(theme::accent(&app.settings.accent).main));
                 ui.label(RichText::new("Playr").size(17.0).strong());
@@ -157,7 +175,6 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                 if folders_open {
                     if lib.snap.playlists.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Turn any folder into a playlist that updates itself.").color(theme::text_3()).size(12.0));
                         if ui.button("📁 Add folder").clicked() {
                             app.actions.push(Action::AddPlaylist);
                         }
@@ -197,7 +214,6 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                 if open {
                     ui.add_space(2.0);
                     if lib.snap.my_playlists.is_empty() && !carrying(app) {
-                        ui.label(RichText::new("Make your own mixes: drag songs onto them from any list.").color(theme::text_3()).size(12.0));
                         if ui.button("＋ New mix").clicked() {
                             app.actions.push(Action::MineNew(Vec::new()));
                         }
@@ -245,7 +261,6 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                 if open {
                     ui.add_space(2.0);
                     if lib.snap.yt_playlists.is_empty() {
-                        ui.label(RichText::new("Stream a YouTube playlist here; songs you have play from your files.").color(theme::text_3()).size(12.0));
                         if ui.button("▶ Import from YouTube").clicked() {
                             app.actions.push(Action::YtImport);
                         }
@@ -284,7 +299,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                             }
                         }
                         let id = p.id;
-                        resp.on_hover_text("From YouTube — songs you have play from your files").context_menu(|ui| actions::yt_playlist_menu(app, ui, id));
+                        resp.context_menu(|ui| actions::yt_playlist_menu(app, ui, id));
                     }
                 }
                 // Carrying songs near the top or bottom edge scrolls to the playlists out of view.
@@ -304,9 +319,12 @@ pub fn show(app: &mut App, ui: &mut Ui) -> egui::Rect {
                         ui.label(RichText::new(text).size(11.5).color(theme::text_3()));
                     });
                 }
-                nav(app, ui, "⚙", "Settings", None, Route::Settings);
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let w = ui.available_width() - 30.0;
+                    ui.allocate_ui(Vec2::new(w, 28.0), |ui| nav(app, ui, "⚙", "Settings", None, Route::Settings));
+                    jobs_button(app, ui);
+                });
             });
-        })
-        .response
-        .rect
+        });
 }

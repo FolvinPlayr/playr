@@ -304,23 +304,31 @@ pub fn plan(lib: &Library, before: Option<&Mixes>) -> Mixes {
 }
 
 /// `n` of your songs from `pool`, liked ones more likely; in a genre mix no band more than
-/// `PER_BAND` times and never twice in a row when it can be helped.
+/// `PER_BAND` times (unless there are too few bands to fill it) and never twice in a row when
+/// it can be helped.
 fn pick_yours(inv: &Inventory, pool: Vec<usize>, n: usize, spread: bool) -> Vec<Item> {
     let ordered = pick(pool.iter().map(|&i| (i, inv.songs[i].weight)).collect(), pool.len());
     let mut per_band: HashMap<&str, usize> = HashMap::new();
     let mut chosen: Vec<usize> = Vec::new();
-    for i in ordered {
-        if chosen.len() >= n {
-            break;
-        }
-        let c = per_band.entry(inv.songs[i].band.as_str()).or_default();
-        if spread && *c >= PER_BAND {
-            continue;
-        }
-        *c += 1;
-        chosen.push(i);
+    let mut left = ordered;
+    let mut cap = if spread { PER_BAND } else { usize::MAX };
+    while chosen.len() < n && !left.is_empty() {
+        left.retain(|&i| {
+            let c = per_band.entry(inv.songs[i].band.as_str()).or_default();
+            if chosen.len() >= n || *c >= cap {
+                return true;
+            }
+            *c += 1;
+            chosen.push(i);
+            false
+        });
+        cap = cap.saturating_add(PER_BAND);
     }
     if spread {
+        if cap > 2 * PER_BAND {
+            // The songs past the limit came last, all of the same few bands: mixed in.
+            chosen = pick(chosen.into_iter().map(|i| (i, 1.0)).collect(), n);
+        }
         // Same band twice in a row: swap the second with the next song of another band.
         for k in 1..chosen.len() {
             if inv.songs[chosen[k]].band == inv.songs[chosen[k - 1]].band {
@@ -496,7 +504,7 @@ pub fn find_new(core: &Core, lib: &Library, mut mix: Mix) -> Mix {
                 mix.note = None;
             }
             mix.new_ids.extend(new.iter().map(|o| o.video_id.clone()));
-            let mine: Vec<Item> = mix.items.drain(..).collect();
+            let mine: Vec<Item> = std::mem::take(&mut mix.items);
             mix.items = interleave(mine, new.into_iter().map(Item::Online).collect());
         }
         Err(e) => mix.note = Some(format!("Couldn't reach YouTube Music ({e:#})")),
@@ -646,12 +654,16 @@ fn from_radio(inv: &Inventory, taken: &mut HashSet<String>, seed: &str, n: usize
     }
 }
 
-/// Songs added to a playing mix at a time, when its queue runs low.
+/// Songs a mix goes on with at a time.
 const MORE: usize = 20;
+/// One of your songs comes up again in a mix after this many others at the earliest; until
+/// then new songs take its place.
+const REST: usize = 60;
 
-/// More songs for a mix that's playing, so it goes on without end: made the way the mix was
-/// (the same share of yours and new), leaving out the songs in `queued` while there are others.
-/// The mix itself stays as it is; these only go on in the queue. A mix that New mixes replaced
+/// More songs for a mix, so it goes on without end (in the queue while it plays, on its page
+/// when scrolled down): made the way the mix was (the same share of yours and new), leaving
+/// out the songs in `queued`. When your songs have all come up, more new ones fill in for them.
+/// The mix itself stays as it is. A mix that New mixes replaced
 /// goes on too, as its id says what it was ("g:metal", "b:powerwolf").
 pub fn more(core: &Core, lib: &Library, id: &str, queued: &[Item]) -> Result<Vec<Item>> {
     let (kind, key) = match id.split_once(':') {
@@ -669,19 +681,26 @@ pub fn more(core: &Core, lib: &Library, id: &str, queued: &[Item]) -> Result<Vec
         MixKind::Band => lib.band(&key).map(|b| b.name.clone()).unwrap_or_else(|| key.clone()),
     };
     let new_share = new_songs(pool.len()) as f64 / LENGTH as f64;
-    let want_new = ((MORE as f64 * new_share).round() as usize).clamp(1, MORE);
+    let new_at_least = ((MORE as f64 * new_share).round() as usize).clamp(1, MORE);
 
-    // Yours: the ones that haven't come up in the queue yet; when all have, the ones that came
-    // up longest ago.
+    // Yours: the ones that haven't come up yet, then the ones that came up long enough ago.
     let in_queue = |s: &Saved| queued.iter().rposition(|q| *q == s.item);
-    let mut fresh_pool: Vec<usize> = pool.iter().copied().filter(|&i| in_queue(&inv.songs[i]).is_none()).collect();
-    let want_mine = (MORE - want_new).min(pool.len());
-    if fresh_pool.len() < want_mine {
-        let mut heard: Vec<(usize, usize)> = pool.iter().filter_map(|&i| in_queue(&inv.songs[i]).map(|at| (at, i))).collect();
-        heard.sort();
-        fresh_pool.extend(heard.into_iter().map(|(_, i)| i).take(want_mine - fresh_pool.len()));
+    let mut mine_pool: Vec<usize> = Vec::new();
+    let mut heard: Vec<(usize, usize)> = Vec::new();
+    for &i in &pool {
+        match in_queue(&inv.songs[i]) {
+            Some(at) => heard.push((at, i)),
+            None => mine_pool.push(i),
+        }
     }
-    let mine = pick_yours(&inv, fresh_pool, want_mine, kind == MixKind::Genre);
+    heard.sort();
+    let want_mine = MORE - new_at_least;
+    if mine_pool.len() < want_mine {
+        let short = want_mine - mine_pool.len();
+        mine_pool.extend(heard.iter().filter(|(at, _)| at + REST <= queued.len()).map(|(_, i)| *i).take(short));
+    }
+    let mut mine = pick_yours(&inv, mine_pool, want_mine, kind == MixKind::Genre);
+    let want_new = MORE - mine.len();
 
     // New: from the same bands and the bands their fans like; when those are used up, YouTube
     // Music's radio from the newest of the mix's online songs.
@@ -713,6 +732,10 @@ pub fn more(core: &Core, lib: &Library, id: &str, queued: &[Item]) -> Result<Vec
             new.extend(from_radio(&inv, &mut taken, &seed, want_new - new.len()));
         }
     }
+    // Not enough new ones (offline, say): your songs again, the longest ago first.
+    let short = MORE.saturating_sub(mine.len() + new.len());
+    let again: Vec<Item> = heard.into_iter().map(|(_, i)| inv.songs[i].item.clone()).filter(|i| !mine.contains(i)).take(short).collect();
+    mine.extend(again);
     Ok(interleave(mine, new.into_iter().map(Item::Online).collect()))
 }
 
@@ -827,7 +850,7 @@ mod tests {
         }
     }
 
-    /// A mix going on past its end, three times over:
+    /// The profile's own mixes going on past their end, many times over:
     /// `PLAYR_DATA_DIR=<copy> cargo test live_more -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -836,31 +859,38 @@ mod tests {
         let core = crate::app_state::Core::init().unwrap();
         crate::library::refresh(&core).unwrap();
         let lib = Library::new(core.snapshot.read().clone());
-        let made = plan(&lib, None);
-        for mix in [made.genres.first(), made.bands.first()].into_iter().flatten() {
-            let mut queue = find_new(&core, &lib, mix.clone()).items;
+        let made = load(&core).unwrap_or_else(|| plan(&lib, None));
+        for mix in made.all() {
+            let mut queue = mix.items.clone();
             println!("\n{} — {} saved, starts with {}", mix.title(), mix.saved, queue.len());
-            for round in 0..3 {
+            for _ in 0..5 {
                 let t = std::time::Instant::now();
                 let more = more(&core, &lib, &mix.id(), &queue).unwrap();
                 let new = more.iter().filter(|i| matches!(i, Item::Online(_))).count();
-                println!("  +{} ({} yours, {new} new) in {:.1} s", more.len(), more.len() - new, t.elapsed().as_secs_f64());
-                if round == 0 {
-                    for i in more.iter().take(6) {
-                        match i {
-                            Item::Local { id } => println!("      {} — {}", lib.track(*id).unwrap().band, lib.track(*id).unwrap().title),
-                            Item::Online(o) => println!("  NEW {} — {}", o.artist, o.title),
-                            Item::Station(_) => {}
-                        }
-                    }
-                }
-                let videos: Vec<&str> = queue.iter().chain(more.iter()).filter_map(|i| if let Item::Online(o) = i { Some(o.video_id.as_str()) } else { None }).collect();
-                let unique: HashSet<&str> = videos.iter().copied().collect();
-                assert_eq!(unique.len(), videos.len(), "an online song came twice");
-                assert!(!more.is_empty());
+                let again = more.iter().filter(|i| queue.contains(i)).count();
+                let soon = more.iter().filter(|i| queue.iter().rev().take(REST - MORE).any(|q| q == *i)).count();
+                println!("  +{} ({} files, {new} online, {again} again, {soon} too soon) in {:.1} s", more.len(), more.len() - new, t.elapsed().as_secs_f64());
+                assert_eq!((more.len(), soon), (MORE, 0));
                 queue.extend(more);
             }
         }
+    }
+
+    #[test]
+    fn few_bands_still_fill_a_mix() {
+        let song = |id: i64, band: &str| Saved { item: Item::Local { id }, band: band.into(), genre: None, weight: 1.0 };
+        // Two bands with 20 songs each, and one with a single song.
+        let songs = (0..41).map(|id| song(id, if id == 40 { "C" } else if id % 2 == 0 { "A" } else { "B" })).collect();
+        let inv = Inventory { songs, genre_names: HashMap::new(), have_videos: HashSet::new(), have_keys: HashSet::new() };
+        let ids = |n: usize| -> HashSet<i64> {
+            let got = pick_yours(&inv, (0..41).collect(), n, true);
+            assert_eq!(got.len(), n);
+            got.iter().map(|i| if let Item::Local { id } = i { *id } else { unreachable!() }).collect()
+        };
+        assert_eq!(ids(26).len(), 26);
+        assert_eq!(ids(41).len(), 41);
+        // With enough to go round, no band gets more than its share.
+        assert!(ids(10).iter().filter(|&&i| i != 40 && i % 2 == 0).count() <= PER_BAND);
     }
 
     #[test]

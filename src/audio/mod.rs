@@ -3,17 +3,20 @@
 //! happens that the player has to react to (a song ended, failed, or finished loading).
 
 mod decoder;
-mod ffmpeg;
+mod fmp4;
+mod hls;
 mod http;
 mod live;
 mod output;
+mod ts;
+mod wide;
 
-pub use decoder::{read_clip, Source};
+pub use decoder::{open_file, read_clip, Converter, Sound, Source};
 pub use http::StreamInfo;
+pub use live::connect;
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -55,6 +58,28 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    fn new() -> Shared {
+        Shared {
+            buf: VecDeque::new(),
+            out_rate: 48_000,
+            out_channels: 2,
+            base: 0.0,
+            consumed: 0,
+            duration: None,
+            playing: false,
+            eof: false,
+            starving: false,
+            volume: 1.0,
+            viz: Box::new([0.0; VIZ_LEN]),
+            viz_pos: 0,
+            loaded: false,
+            gen: 0,
+            interrupt: None,
+            live_title: None,
+            recent: None,
+        }
+    }
+
     pub fn position(&self) -> f64 {
         self.base + self.consumed as f64 / self.out_rate.max(1) as f64
     }
@@ -105,35 +130,12 @@ pub struct Engine {
 impl Engine {
     pub fn new(waker: impl Fn() + Send + Sync + 'static) -> Engine {
         let waker: Waker = Arc::new(waker);
-        let shared = Arc::new(Mutex::new(Shared {
-            buf: VecDeque::new(),
-            out_rate: 48_000,
-            out_channels: 2,
-            base: 0.0,
-            consumed: 0,
-            duration: None,
-            playing: false,
-            eof: false,
-            starving: false,
-            volume: 1.0,
-            viz: Box::new([0.0; VIZ_LEN]),
-            viz_pos: 0,
-            loaded: false,
-            gen: 0,
-            interrupt: None,
-            live_title: None,
-            recent: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
         let output = output::Output::start(shared.clone(), tx.clone());
         decoder::spawn(shared.clone(), rx, events.clone(), waker);
         Engine { shared, cmd: tx, events, token: AtomicU64::new(0), output }
-    }
-
-    /// Where ffmpeg is (used for formats the built-in decoders can't read).
-    pub fn set_ffmpeg(&self, path: Option<PathBuf>) {
-        *ffmpeg::FFMPEG.lock() = path;
     }
 
     /// Opens a song (paused unless `play`), starting `start` seconds in. Returns a token that

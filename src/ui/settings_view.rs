@@ -3,15 +3,14 @@
 use super::actions::{self, Action};
 use super::keys;
 use super::theme;
-use super::skin;
 use super::widgets::{self, split_row};
 use super::{App, Route};
 use crate::api;
-use crate::settings::YoutubeAccount;
+use crate::settings::{Settings, YoutubeAccount};
+use crate::installer::{self, Tool};
 use crate::tools::ToolStatus;
 use crate::ytweb::{Account, Accounts};
-use egui::{Color32, RichText, Ui};
-use serde_json::json;
+use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Ui, Vec2};
 
 #[derive(Default)]
 pub struct SettingsView {
@@ -51,10 +50,7 @@ fn load_web_accounts(app: &mut App) {
 fn set_sign_in(app: &mut App, choice: Option<String>) {
     app.settings_view.sign_in_test = None;
     app.settings_view.web_accounts = None;
-    app.run(move |core| api::update_settings(core, json!({ "youtubeSignIn": choice })), |app, s| {
-        app.set_settings(s);
-        load_web_accounts(app);
-    });
+    app.update_settings_then(move |s| s.youtube_sign_in = choice, load_web_accounts);
 }
 
 /// A dropdown of the sign-in's accounts. Returns the one picked.
@@ -77,11 +73,8 @@ pub(super) fn account_picker(ui: &mut Ui, id: &str, accounts: &Accounts, chosen:
 
 /// Makes Playr use `a` from now on, then runs `then`.
 pub(super) fn choose_account(app: &mut App, a: &Account, then: impl FnOnce(&mut App) + Send + 'static) {
-    let patch = json!({ "youtubeAccount": YoutubeAccount { key: a.key.clone(), name: a.label() } });
-    app.run(move |core| api::update_settings(core, patch), |app, s| {
-        app.set_settings(s);
-        then(app);
-    });
+    let account = YoutubeAccount { key: a.key.clone(), name: a.label() };
+    app.update_settings_then(move |s| s.youtube_account = Some(account), then);
 }
 
 fn youtube_web_account(app: &mut App, ui: &mut Ui) {
@@ -149,26 +142,20 @@ fn youtube_account(app: &mut App, ui: &mut Ui, accent: egui::Color32) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("✔").color(theme::good()));
                 ui.label(RichText::new(format!("Linked to {}", st.channel.as_deref().unwrap_or("your YouTube account"))).strong());
-                if ui.add_enabled(busy.is_none(), egui::Button::new("Unlink")).on_hover_text("Playr forgets the link and tells Google to drop it").clicked() {
+                if ui.add_enabled(busy.is_none(), egui::Button::new("Unlink")).clicked() {
                     account_call(app, "Unlinking…", |core| api::yt_unlink(core, false));
                 }
             });
-            ui.label(
-                RichText::new("Import your playlists with ＋ next to YOUTUBE PLAYLISTS; export a folder playlist from its ⋯ menu.")
-                    .size(11.5)
-                    .color(theme::text_3()),
-            );
         }
         Some(st) if st.has_client => {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(busy.is_none(), egui::Button::new(RichText::new("Link account").color(egui::Color32::WHITE)).fill(accent)).clicked() {
-                    account_call(app, "Waiting for you in the browser… (allow Playr there, then come back)", api::yt_link);
+                    account_call(app, "Waiting for you in the browser…", api::yt_link);
                 }
                 if ui.add_enabled(busy.is_none(), egui::Button::new("Use another client")).clicked() {
                     account_call(app, "Removing…", |core| api::yt_unlink(core, true));
                 }
             });
-            ui.label(RichText::new("Your browser opens Google's page: pick the account, allow access, and come back here.").size(11.5).color(theme::text_3()));
         }
         Some(_) => {
             for (i, step) in SETUP_STEPS.iter().enumerate() {
@@ -214,12 +201,11 @@ fn youtube_account(app: &mut App, ui: &mut Ui, accent: egui::Color32) {
     }
 }
 
-fn check_tools(app: &mut App) {
+pub(super) fn check_tools(app: &mut App) {
     app.settings_view.checking = true;
-    app.run(|core| api::check_tools(core), |app, tools| {
+    app.run(api::check_tools, |app, tools| {
         app.has_ytdlp = tools.iter().any(|t| t.name == "yt-dlp" && t.path.is_some());
-        app.has_ffmpeg = tools.iter().any(|t| t.name == "ffmpeg" && t.path.is_some());
-        app.player.engine.set_ffmpeg(app.core.tools.read().ffmpeg.clone());
+        app.has_deno = tools.iter().any(|t| t.name == "deno" && t.path.is_some());
         app.settings_view.tools = Some(tools);
         app.settings_view.checking = false;
     });
@@ -234,6 +220,50 @@ fn section(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
         }
         ui.add_space(8.0);
         add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+/// A section with a long list that can be folded away: clicking its title row flips it, and a
+/// triangle before the title points right (folded) or down (open). Folded, `count` sits at the
+/// row's right end. These start folded; `UiPrefs.settings_open` keeps the ones opened.
+fn folding_section(app: &mut App, ui: &mut Ui, key: &str, title: &str, sub: &str, count: Option<String>, add: impl FnOnce(&mut App, &mut Ui)) {
+    let open = app.prefs.settings_open.contains(key);
+    let accent = theme::accent(&app.settings.accent);
+    widgets::card(ui, theme::surface(), 8, 14, |ui| {
+        ui.set_width(ui.available_width());
+        let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+        let lit = resp.hovered();
+        let p = ui.painter();
+        let c = Pos2::new(row.left() + 5.0, row.center().y);
+        let points = if open {
+            vec![c + Vec2::new(-5.0, -2.5), c + Vec2::new(5.0, -2.5), c + Vec2::new(0.0, 3.5)]
+        } else {
+            vec![c + Vec2::new(-2.5, -5.0), c + Vec2::new(3.5, 0.0), c + Vec2::new(-2.5, 5.0)]
+        };
+        p.add(egui::Shape::convex_polygon(points, if lit { accent.text } else { theme::text_2() }, egui::Stroke::NONE));
+        let color = if lit { accent.text } else { ui.visuals().strong_text_color() };
+        p.text(Pos2::new(row.left() + 17.0, row.center().y), Align2::LEFT_CENTER, title, FontId::proportional(15.0), color);
+        if let Some(n) = count.filter(|_| !open) {
+            p.text(row.right_center(), Align2::RIGHT_CENTER, n, FontId::proportional(12.0), theme::text_3());
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if open {
+                app.prefs.settings_open.remove(key);
+                // A shortcut waiting for its new keys would keep every shortcut off.
+                *keys::CAPTURE.lock() = None;
+            } else {
+                app.prefs.settings_open.insert(key.to_string());
+            }
+            app.save_prefs();
+        }
+        if open {
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(12.0).color(theme::text_3()));
+            }
+            ui.add_space(8.0);
+            add(app, ui);
+        }
     });
     ui.add_space(12.0);
 }
@@ -261,12 +291,14 @@ fn row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
 }
 
-fn choice(app: &mut App, ui: &mut Ui, id: &str, key: &str, current: &str, options: &[(&str, &str)]) {
+/// A dropdown of `options` (value, label); `set` saves the value picked.
+fn choice(app: &mut App, ui: &mut Ui, id: &str, current: &str, options: &[(&str, &str)], set: fn(&mut Settings, String)) {
     let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| *l).unwrap_or(current);
     egui::ComboBox::from_id_salt(id).selected_text(label).width(240.0).show_ui(ui, |ui| {
         for (v, l) in options {
             if ui.selectable_label(current == *v, *l).clicked() {
-                app.update_settings(json!({ key: v }));
+                let v = v.to_string();
+                app.update_settings(move |s| set(s, v));
             }
         }
     });
@@ -296,7 +328,7 @@ fn youtube_sign_in(app: &mut App, ui: &mut Ui, current: Option<&str>) {
         set_sign_in(app, choice);
     }
     if let Some(choice) = current {
-        if app.has_ytdlp && ui.button("Test").on_hover_text("Ask YouTube for one song, signed in").clicked() {
+        if app.has_ytdlp && ui.button("Test").clicked() {
             app.settings_view.sign_in_test = Some("Testing…".into());
             let choice = choice.to_string();
             app.spawn_core(move |core| api::test_youtube_sign_in(core, choice), |app, r| {
@@ -317,32 +349,18 @@ fn radio_slots(app: &mut App, ui: &mut Ui) {
         let n = text.parse::<usize>().ok().map(|n| n.clamp(1, crate::radio::MAX_SLOTS));
         if let Some(n) = n.filter(|n| *n != current && !ui.input(|i| i.key_pressed(egui::Key::Escape))) {
             app.settings.radio_slots = n;
-            app.update_settings(json!({ "radioSlots": n }));
+            app.update_settings(move |s| s.radio_slots = n);
         }
     } else if resp.has_focus() {
         app.settings_view.radio_slots = Some(text);
     }
 }
 
-fn toggle(app: &mut App, ui: &mut Ui, key: &str, value: bool) {
-    let mut v = value;
-    let changed = match skin::get() {
-        Some(sk) => {
-            // The pack's checkbox, at one texel per pixel-ish (it's 20 texels wide).
-            let t = skin::texel_n(ui.ctx(), 1.0);
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0 * t, 20.0 * t), egui::Sense::click());
-            let hovered = ui.rect_contains_pointer(rect);
-            let sprite = &sk.checkbox[usize::from(v) * 2 + usize::from(hovered)];
-            skin::stamp(ui.painter(), sprite, rect.min, t, false);
-            if resp.clicked() {
-                v = !v;
-            }
-            resp.clicked()
-        }
-        None => ui.checkbox(&mut v, "").changed(),
-    };
-    if changed {
-        app.update_settings(json!({ key: v }));
+/// A switch showing `value`; `flip` turns the setting over (the one saved, so two quick clicks
+/// flip it twice).
+fn toggle(app: &mut App, ui: &mut Ui, value: bool, flip: fn(&mut Settings)) {
+    if ui.checkbox(&mut value.clone(), "").changed() {
+        app.update_settings(flip);
     }
 }
 
@@ -352,10 +370,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("settings").show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 10, bottom: 18 }).show(ui, |ui| {
             ui.label(RichText::new("Settings").size(24.0).strong());
-            ui.label(RichText::new("Everything is saved as soon as you change it.").color(theme::text_3()));
             ui.add_space(12.0);
 
-            section(ui, "Music folders", "Playr scans these folders (and their sub-folders) for music.", |ui| {
+            section(ui, "Music folders", "", |ui| {
                 if s.library_folders.is_empty() {
                     ui.label(RichText::new("No folders yet.").color(theme::text_3()));
                 }
@@ -366,7 +383,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(format!("📁 {f}")).on_hover_text(f);
                         },
                         |ui| {
-                            if ui.small_button("Remove").on_hover_text("Remove from library (files stay on disk)").clicked() {
+                            if ui.small_button("Remove").clicked() {
                                 app.actions.push(Action::RemoveLibraryFolder(f.clone()));
                             }
                             if ui.small_button("Open").clicked() {
@@ -388,7 +405,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 });
             });
 
-            section(ui, "Folder playlists", "A folder playlist shows exactly what's in its folders — add or delete files and it updates by itself.", |ui| {
+            section(ui, "Folder playlists", "", |ui| {
                 let lib = app.lib.clone();
                 if lib.snap.playlists.is_empty() {
                     ui.label(RichText::new("No folder playlists yet.").color(theme::text_3()));
@@ -402,7 +419,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new(n).color(theme::text_3()).size(12.0));
                         },
                         |ui| {
-                            if ui.small_button("Remove").on_hover_text("Remove the playlist (folders and files stay)").clicked() {
+                            if ui.small_button("Remove").clicked() {
                                 app.actions.push(Action::RemovePlaylist(p.id));
                             }
                             if ui.small_button("Open").clicked() {
@@ -422,64 +439,51 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
 
             section(ui, "File names", "", |ui| {
-                row(ui, "Prefer the Artist tag", "Use the Artist tag inside the file instead of the file name when a file has one.", |ui| toggle(app, ui, "preferTagArtist", s.prefer_tag_artist));
-                row(ui, "Name style", "Used when downloading and when renaming files from their tags.", |ui| {
-                    choice(app, ui, "name-style", "nameStyle", &s.name_style, &[
+                row(ui, "Prefer the Artist tag", "Over the band in the file name.", |ui| {
+                    toggle(app, ui, s.prefer_tag_artist, |s| s.prefer_tag_artist = !s.prefer_tag_artist)
+                });
+                row(ui, "Name style", "For downloads and renaming from tags.", |ui| {
+                    choice(app, ui, "name-style", &s.name_style, &[
                         ("band_title", "BAND song name (ALESTORM drink)"),
                         ("band_dash_title", "Band - Song (Alestorm - Drink)"),
                         ("title", "Song name only"),
-                    ])
+                    ], |s, v| s.name_style = v)
                 });
             });
 
             section(ui, "Shuffle & ratings", "", |ui| {
-                row(ui, "Smart shuffle", "Songs you like (higher rating) come up sooner and more often.", |ui| toggle(app, ui, "smartShuffle", s.smart_shuffle));
+                row(ui, "Smart shuffle", "Favours higher-rated songs.", |ui| {
+                    toggle(app, ui, s.smart_shuffle, |s| s.smart_shuffle = !s.smart_shuffle)
+                });
                 ui.label(
-                    RichText::new("How ratings work: every song starts at 3★. Listening to 80% or more raises it, skipping early lowers it. Setting stars yourself gives a starting point that your listening keeps fine-tuning.")
+                    RichText::new("Songs start at 3★. Hearing 80% or more raises the rating, skipping lowers it.")
                         .size(12.0)
                         .color(theme::text_3()),
                 );
             });
 
             section(ui, "Mixes n' Radio", "", |ui| {
-                let hint = format!("How many radio stations the Mixes n' Radio page has room for — type a number from 1 to {}.", crate::radio::MAX_SLOTS);
+                let hint = format!("1 to {}", crate::radio::MAX_SLOTS);
                 row(ui, "Radio slots", &hint, |ui| radio_slots(app, ui));
                 let hidden = super::mixes::hidden_radios(app);
                 if hidden > 0 {
-                    let (are, them) = if hidden == 1 { ("is", "it") } else { ("are", "them") };
-                    let text = format!("{} past this number {are} kept — raise the number to see {them} again.", actions::plural(hidden, "radio"));
+                    let text = format!("{} hidden", actions::plural(hidden, "radio"));
                     ui.label(RichText::new(text).size(12.0).color(theme::text_3()));
                 }
             });
 
             section(ui, "Appearance", "", |ui| {
-                let family = theme::skin_family(&s.skin);
-                row(ui, "Skin", "The whole look of the player.", |ui| {
-                    for (id, name, about) in theme::SKINS.into_iter().filter(|(id, ..)| skin::available(id)) {
-                        if ui.selectable_label(family == id, name).on_hover_text(about).clicked() && family != id {
-                            app.update_settings(json!({ "skin": id }));
-                        }
-                    }
-                });
                 row(ui, "Accent colour", "", |ui| {
-                    // A skin with its own colours offers those (Bog: Winter, Fall…) instead of the accents.
-                    let variants = theme::skin_variants(family);
-                    let swatches: Vec<(&str, &str, Color32, bool)> = if variants.is_empty() {
-                        theme::ACCENTS.iter().map(|(id, label)| (*id, *label, theme::accent_named(id).main, s.accent == *id)).collect()
-                    } else {
-                        variants.iter().map(|(id, label, c)| (*id, *label, *c, s.skin == *id)).collect()
-                    };
                     let mut picked = None;
-                    for (id, label, c, sel) in swatches {
+                    for (id, label) in theme::ACCENTS {
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-                        ui.painter().circle_filled(r.center(), 10.0, c);
-                        if sel {
+                        ui.painter().circle_filled(r.center(), 10.0, theme::accent(id).main);
+                        if s.accent == id {
                             ui.painter().circle_stroke(r.center(), 12.0, (2.0, theme::text()));
                             picked = Some(label);
                         }
                         if resp.on_hover_text(label).clicked() {
-                            let key = if variants.is_empty() { "accent" } else { "skin" };
-                            app.update_settings(json!({ key: id }));
+                            app.update_settings(move |s| s.accent = id.to_string());
                         }
                     }
                     if let Some(label) = picked {
@@ -490,31 +494,33 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     let mut z = (s.ui_zoom * 100.0).round() as f32;
                     let r = ui.add(egui::Slider::new(&mut z, 60.0..=200.0).step_by(5.0).suffix("%"));
                     if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                        app.update_settings(json!({ "uiZoom": (z / 100.0) as f64 }));
+                        app.update_settings(move |s| s.ui_zoom = (z / 100.0) as f64);
                     }
                 });
             });
 
             section(ui, "Downloads & converting", "", |ui| {
-                row(ui, "Download format", "MP3 plays everywhere. “Original” keeps YouTube's audio as it is (no re-encoding).", |ui| {
-                    choice(app, ui, "dl-format", "downloadFormat", &s.download_format, &[("mp3", "MP3"), ("original", "Original quality")])
+                row(ui, "Download format", "", |ui| {
+                    choice(app, ui, "dl-format", &s.download_format, &[("mp3", "MP3"), ("original", "Original quality (no re-encode)")], |s, v| s.download_format = v)
                 });
-                row(ui, "MP3 quality", "For downloads and conversions.", |ui| {
-                    choice(app, ui, "mp3-q", "mp3Quality", &s.mp3_quality, &[
+                row(ui, "MP3 quality", "", |ui| {
+                    choice(app, ui, "mp3-q", &s.mp3_quality, &[
                         ("v0", "Best (VBR ~245 kbps)"),
                         ("320", "320 kbps"),
                         ("256", "256 kbps"),
                         ("192", "192 kbps"),
                         ("128", "128 kbps"),
-                    ])
+                    ], |s, v| s.mp3_quality = v)
                 });
-                row(ui, "Embed cover art", "Save the album art into downloaded files.", |ui| toggle(app, ui, "embedCover", s.embed_cover));
-                row(ui, "Delete the original after converting", "So converted songs don't show up twice (it goes to the Recycle Bin).", |ui| {
-                    toggle(app, ui, "deleteOriginalAfterConvert", s.delete_original_after_convert)
+                row(ui, "Embed cover art", "", |ui| {
+                    toggle(app, ui, s.embed_cover, |s| s.embed_cover = !s.embed_cover)
+                });
+                row(ui, "Delete the original after converting", &format!("Moves it to the {}.", actions::trash_name()), |ui| {
+                    toggle(app, ui, s.delete_original_after_convert, |s| s.delete_original_after_convert = !s.delete_original_after_convert)
                 });
             });
 
-            section(ui, "Tools", "Playr uses yt-dlp for YouTube Music and ffmpeg for converting and some formats.", |ui| {
+            section(ui, "Tools", "Needed for YouTube Music.", |ui| {
                 match &app.settings_view.tools.clone() {
                     None => {
                         ui.horizontal(|ui| {
@@ -524,45 +530,79 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     Some(tools) => {
                         for t in tools {
-                            let key = match t.name.as_str() {
-                                "yt-dlp" => Some("ytdlpPath"),
-                                "ffmpeg" => Some("ffmpegPath"),
-                                _ => None,
+                            let Some(tool) = Tool::from_name(&t.name) else { continue };
+                            // Whether the user picked its location, and how to set that.
+                            type SetPath = fn(&mut Settings, Option<String>);
+                            let (custom, set): (bool, SetPath) = match tool {
+                                Tool::YtDlp => (s.ytdlp_path.is_some(), |s, p| s.ytdlp_path = p),
+                                Tool::Deno => (s.deno_path.is_some(), |s, p| s.deno_path = p),
                             };
+                            let busy = installer::busy(tool);
+                            let mut install = false;
                             split_row(
                                 ui,
                                 |ui| {
                                     ui.label(RichText::new(&t.name).strong());
+                                    if busy {
+                                        widgets::spinner(ui, 12.0);
+                                        ui.label(RichText::new("Installing…").color(theme::text_2()));
+                                        return;
+                                    }
                                     match &t.path {
                                         Some(p) => {
                                             ui.label(RichText::new("✔").color(theme::good()));
                                             ui.label(RichText::new(t.version.clone().unwrap_or_default()).color(theme::text_2()));
+                                            if t.own {
+                                                ui.label(RichText::new("Installed by Playr").size(11.5).color(accent.text));
+                                            }
                                             ui.label(RichText::new(p).color(theme::text_3()).size(11.5)).on_hover_text(p);
                                         }
                                         None => {
-                                            ui.label(RichText::new(format!("Not found. Install it with {}", t.install_hint)).color(theme::warn()))
-                                                .on_hover_text(&t.install_hint);
+                                            ui.label(RichText::new("Not found.").color(theme::warn()));
+                                            let fill = egui::Button::new(RichText::new("Install…").color(Color32::WHITE)).fill(accent.main).small();
+                                            install = ui.add(fill).clicked();
                                         }
                                     }
                                 },
                                 |ui| {
-                                    let Some(key) = key else { return };
-                                    let custom = if key == "ytdlpPath" { s.ytdlp_path.is_some() } else { s.ffmpeg_path.is_some() };
+                                    if busy {
+                                        return;
+                                    }
                                     if custom && ui.small_button("Find automatically").clicked() {
-                                        app.update_settings(json!({ key: null }));
-                                        check_tools(app);
+                                        app.update_settings_then(move |s| set(s, None), check_tools);
                                     }
                                     if ui.small_button("Locate…").clicked() {
-                                        let key = key.to_string();
                                         app.spawn(|| api::pick_file(Some("Locate the program".into()), false), move |app, p| {
                                             if let Some(p) = p {
-                                                app.update_settings(json!({ key: p }));
-                                                check_tools(app);
+                                                app.update_settings_then(move |s| set(s, Some(p)), check_tools);
                                             }
                                         });
                                     }
+                                    if t.own {
+                                        if ui.small_button("Remove").clicked() {
+                                            app.actions.push(Action::RemoveTool(tool));
+                                        }
+                                        if tool != Tool::YtDlp && ui.small_button("Reinstall / update").clicked() {
+                                            super::install::start(app, vec![tool]);
+                                        }
+                                    }
                                 },
                             );
+                            if install {
+                                super::install::open(app, None);
+                            }
+                            if t.own_unused && !busy {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Playr's own copy of {} is unused.", t.name))
+                                            .size(11.5)
+                                            .color(theme::text_3()),
+                                    );
+                                    if ui.small_button("Remove it").clicked() {
+                                        app.actions.push(Action::RemoveTool(tool));
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -570,9 +610,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if ui.button("Re-check").clicked() {
                         check_tools(app);
                     }
-                    if app.has_ytdlp && ui.button("Update yt-dlp").on_hover_text("If YouTube playback stops working one day, updating yt-dlp usually fixes it.").clicked() {
+                    if app.has_ytdlp && ui.button("Update yt-dlp").on_hover_text("Usually fixes YouTube when it stops playing").clicked() {
                         app.settings_view.ytdlp_update = Some("Updating…".into());
-                        app.run(|core| api::update_ytdlp(core), |app, out| app.settings_view.ytdlp_update = Some(out));
+                        app.run(api::update_ytdlp, |app, out| app.settings_view.ytdlp_update = Some(out));
                     }
                 });
                 if let Some(out) = &app.settings_view.ytdlp_update {
@@ -584,28 +624,21 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 row(
                     ui,
                     "Sign-in",
-                    "Borrow your YouTube login from this browser (be signed in to YouTube there): to import your playlists, private ones \
-                     and Liked music too, and to export playlists to YouTube. Playback uses it only when YouTube wants proof Playr isn't a bot.",
+                    "Uses this browser's YouTube login for your playlists and exports, and for playback only if YouTube asks for it.",
                     |ui| youtube_sign_in(app, ui, s.youtube_sign_in.as_deref()),
                 );
                 if let Some(out) = &app.settings_view.sign_in_test {
                     ui.add(egui::Label::new(RichText::new(out).size(12.0).color(theme::text_2())).wrap());
                 }
                 if s.youtube_sign_in.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-                    row(
-                        ui,
-                        "Account",
-                        "A browser can be signed in to several Google accounts. Playr uses this one for your playlists, Liked music and exports.",
-                        |ui| youtube_web_account(app, ui),
-                    );
+                    row(ui, "Account", "", |ui| youtube_web_account(app, ui));
                 }
                 ui.add_space(6.0);
                 let official = |app: &mut App, ui: &mut Ui| {
                     ui.label(
                         RichText::new(
-                            "For when Playr can't read your browser's sign-in (Chrome, Edge and Brave on Windows lock theirs away). \
-                             It goes through YouTube's official API with a Google Cloud project of your own: free, set up once, and only you use it. \
-                             While linked, your playlists and exports go through it, and exports count against its daily quota (about 200 songs).",
+                            "For browsers Playr can't read (Chrome, Edge and Brave on Windows). \
+                             Needs a free Google Cloud project of your own; exports are limited to about 200 songs a day.",
                         )
                         .size(11.5)
                         .color(theme::text_3()),
@@ -626,10 +659,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             });
 
-            section(ui, "Merged bands", "Band names you told Playr to treat as another band.", |ui| {
+            let merged = (!app.lib.snap.aliases.is_empty()).then(|| actions::fmt_num(app.lib.snap.aliases.len()));
+            folding_section(app, ui, "merged", "Merged bands", "", merged, |app, ui| {
                 let aliases = app.lib.snap.aliases.clone();
                 if aliases.is_empty() {
-                    ui.label(RichText::new("None. Merge typo variants from the Bands page.").color(theme::text_3()));
+                    ui.label(RichText::new("None yet.").color(theme::text_3()));
                 }
                 for a in aliases {
                     split_row(
@@ -648,7 +682,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             });
 
-            section(ui, "Keyboard shortcuts", "Click a shortcut, then press the new keys. Right-click to remove one.", |ui| shortcuts(app, ui));
+            let changed = (!app.settings.keybinds.is_empty()).then(|| format!("{} changed", app.settings.keybinds.len()));
+            folding_section(app, ui, "shortcuts", "Keyboard shortcuts", "Click to change, right-click to remove.", changed, shortcuts);
 
             ui.label(RichText::new(format!("Playr {} · data in {}", env!("CARGO_PKG_VERSION"), crate::util::path_str(&app.core.data_dir))).size(11.5).color(theme::text_3()));
         });
@@ -674,9 +709,10 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
                         Some(i) if *i < list.len() => list[*i] = combo,
                         _ => list.push(combo),
                     }
-                    let mut map = app.settings.keybinds.clone();
-                    map.insert(id.clone(), list);
-                    app.update_settings(json!({ "keybinds": map }));
+                    let id = id.clone();
+                    app.update_settings(move |s| {
+                        s.keybinds.insert(id, list);
+                    });
                 }
             }
         }
@@ -697,13 +733,14 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
                         *keys::CAPTURE.lock() = Some((id.to_string(), Some(i)));
                     }
                     let id_s = id.to_string();
-                    resp.on_hover_text("Click, then press the new keys").context_menu(|ui| {
+                    resp.context_menu(|ui| {
                         if ui.button("Remove this shortcut").clicked() {
                             let mut l = keys::bindings(app, &id_s);
                             l.remove(i);
-                            let mut map = app.settings.keybinds.clone();
-                            map.insert(id_s.clone(), l);
-                            app.update_settings(json!({ "keybinds": map }));
+                            let id = id_s.clone();
+                            app.update_settings(move |s| {
+                                s.keybinds.insert(id, l);
+                            });
                             ui.close();
                         }
                     });
@@ -713,15 +750,16 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
                     *keys::CAPTURE.lock() = Some((id.to_string(), None));
                 }
                 if app.settings.keybinds.contains_key(*id) && ui.small_button("↺").on_hover_text("Back to default").clicked() {
-                    let mut map = app.settings.keybinds.clone();
-                    map.remove(*id);
-                    app.update_settings(json!({ "keybinds": map }));
+                    let id = id.to_string();
+                    app.update_settings(move |s| {
+                        s.keybinds.remove(&id);
+                    });
                 }
             });
         }
     }
     if !app.settings.keybinds.is_empty() && ui.button("Reset all to defaults").clicked() {
-        app.update_settings(json!({ "keybinds": {} }));
+        app.update_settings(|s| s.keybinds.clear());
         app.toasts.success("Shortcuts reset");
     }
 }

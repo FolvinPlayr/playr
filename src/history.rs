@@ -33,8 +33,7 @@ pub struct PlaySession {
     pub duration: f64,
     /// Share of the song heard, 0..1.
     pub fraction: f64,
-    /// "complete" | "skip" | "stop"
-    pub outcome: String,
+    pub outcome: stats::Outcome,
     /// The user picked this song explicitly (vs. shuffle/auto-advance).
     pub manual: bool,
     pub context: Option<String>,
@@ -42,7 +41,7 @@ pub struct PlaySession {
 
 impl PlaySession {
     pub fn as_stopped(&self) -> PlaySession {
-        PlaySession { outcome: "stop".into(), ..self.clone() }
+        PlaySession { outcome: stats::Outcome::Stop, ..self.clone() }
     }
 }
 
@@ -81,7 +80,7 @@ pub fn insert_session(conn: &Connection, s: &PlaySession) -> Result<Option<i64>>
         _ => return Ok(None),
     };
     let fraction = s.fraction.clamp(0.0, 1.0);
-    let outcome = stats::Outcome::parse(&s.outcome);
+    let outcome = s.outcome;
     // A song you picked yourself and abandoned within 3s is a mis-click, not an opinion.
     if s.manual && outcome == stats::Outcome::Skip && s.listened < 3.0 {
         return Ok(None);
@@ -106,8 +105,7 @@ pub fn track_stats(conn: &Connection, track_id: i64) -> Result<TrackStats> {
     Ok(stats::compute(plays.get(&track_id).map(|v| v.as_slice()).unwrap_or(&[]), manual, util::now()))
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct RecordedPlay {
     pub track_id: i64,
     pub stats: TrackStats,
@@ -189,8 +187,7 @@ pub fn reset_stats(core: &Core, ids: &[i64]) -> Result<Vec<RecordedPlay>> {
 // ---------------------------------------------------------------------------------------------
 // Stats page
 
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct Totals {
     pub listens: u32,
     pub plays: u32,
@@ -201,21 +198,18 @@ pub struct Totals {
     pub first_play: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct DayStat {
     pub day: String,
     pub listens: u32,
     pub minutes: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct TrackRank {
     pub id: i64,
     pub title: String,
     pub band: String,
-    pub band_key: String,
     pub online: bool,
     pub present: bool,
     pub video_id: Option<String>,
@@ -225,11 +219,9 @@ pub struct TrackRank {
     pub plays: u32,
     pub skips: u32,
     pub listen_time: f64,
-    pub rating: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct BandRank {
     pub band: String,
     pub band_key: String,
@@ -240,8 +232,7 @@ pub struct BandRank {
     pub songs: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct RecentPlay {
     pub track_id: i64,
     pub title: String,
@@ -252,12 +243,10 @@ pub struct RecentPlay {
     pub thumbnail: Option<String>,
     pub started_at: i64,
     pub fraction: f64,
-    pub listened: f64,
     pub outcome: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct StatsOut {
     pub days: Option<u32>,
     pub totals: Totals,
@@ -278,7 +267,6 @@ struct Ident {
     video_id: Option<String>,
     thumbnail: Option<String>,
     has_cover: bool,
-    rating: f64,
 }
 
 /// Names for every song that has history – including deleted files and online songs.
@@ -297,7 +285,6 @@ fn identities(core: &Core, conn: &Connection) -> Result<HashMap<i64, Ident>> {
                 video_id: None,
                 thumbnail: None,
                 has_cover: t.has_cover,
-                rating: t.stats.rating,
             },
         );
     }
@@ -329,7 +316,6 @@ fn identities(core: &Core, conn: &Connection) -> Result<HashMap<i64, Ident>> {
                     video_id: vid,
                     thumbnail: thumb,
                     has_cover: false,
-                    rating: 0.0,
                 },
             );
         } else {
@@ -346,7 +332,6 @@ fn identities(core: &Core, conn: &Connection) -> Result<HashMap<i64, Ident>> {
                     video_id: None,
                     thumbnail: None,
                     has_cover: false,
-                    rating: 0.0,
                 },
             );
         }
@@ -406,7 +391,6 @@ pub fn overview(core: &Core, days: Option<u32>) -> Result<StatsOut> {
             id: *id,
             title: ident.title.clone(),
             band: ident.band.clone(),
-            band_key: ident.band_key.clone(),
             online: ident.online,
             present: ident.present,
             video_id: ident.video_id.clone(),
@@ -416,7 +400,6 @@ pub fn overview(core: &Core, days: Option<u32>) -> Result<StatsOut> {
             plays: *plays,
             skips: *skips,
             listen_time: *time,
-            rating: ident.rating,
         });
     }
     for (key, songs) in band_songs {
@@ -479,14 +462,14 @@ pub fn overview(core: &Core, days: Option<u32>) -> Result<StatsOut> {
 
     let recent = {
         let mut stmt = conn.prepare(
-            "SELECT track_id, started_at, fraction, listened, outcome FROM plays ORDER BY started_at DESC LIMIT 40",
+            "SELECT track_id, started_at, fraction, outcome FROM plays ORDER BY started_at DESC LIMIT 40",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, String>(4)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, String>(3)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, started_at, fraction, listened, outcome) = row?;
+            let (id, started_at, fraction, outcome) = row?;
             let Some(ident) = ids.get(&id) else { continue };
             out.push(RecentPlay {
                 track_id: id,
@@ -498,7 +481,6 @@ pub fn overview(core: &Core, days: Option<u32>) -> Result<StatsOut> {
                 thumbnail: ident.thumbnail.clone(),
                 started_at,
                 fraction,
-                listened,
                 outcome,
             });
         }
@@ -508,28 +490,23 @@ pub fn overview(core: &Core, days: Option<u32>) -> Result<StatsOut> {
     Ok(StatsOut { days, totals, daily, hours, top_tracks, top_bands, most_skipped, recent })
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PlayRow {
     pub started_at: i64,
     pub fraction: f64,
-    pub listened: f64,
     pub outcome: String,
-    pub manual: bool,
 }
 
 pub fn recent_plays_for(conn: &Connection, track_id: i64, limit: u32) -> Result<Vec<PlayRow>> {
     let mut stmt = conn.prepare(
-        "SELECT started_at, fraction, listened, outcome, manual FROM plays WHERE track_id = ?1 ORDER BY started_at DESC LIMIT ?2",
+        "SELECT started_at, fraction, outcome FROM plays WHERE track_id = ?1 ORDER BY started_at DESC LIMIT ?2",
     )?;
     let rows = stmt
         .query_map(params![track_id, limit], |r| {
             Ok(PlayRow {
                 started_at: r.get(0)?,
                 fraction: r.get(1)?,
-                listened: r.get(2)?,
-                outcome: r.get(3)?,
-                manual: r.get::<_, i64>(4)? != 0,
+                outcome: r.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -143,7 +143,7 @@ pub fn hash64(data: &[u8]) -> u64 {
     h
 }
 
-/// A tiny counting semaphore to limit heavy background work (ffmpeg, downloads).
+/// A tiny counting semaphore to limit heavy background work (converting, downloads).
 pub struct Semaphore {
     count: Mutex<usize>,
     cv: Condvar,
@@ -170,6 +170,12 @@ impl Drop for Permit<'_> {
         *self.0.count.lock() += 1;
         self.0.cv.notify_one();
     }
+}
+
+/// Runs something that reads a file nobody vouches for: a damaged one may trip up the code
+/// reading it, and must then only fail to be read.
+pub fn guarded<T>(read: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| Err(anyhow::anyhow!("the file is damaged")))
 }
 
 #[cfg(test)]

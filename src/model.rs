@@ -162,7 +162,7 @@ impl Library {
                 .map(|i| tracks[i].id)
                 .collect();
         }
-        bands.sort_by(|a, b| a.unknown.cmp(&b.unknown).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        bands.sort_by_cached_key(|b| (b.unknown, b.name.to_lowercase()));
         self.band_index = bands.iter().enumerate().map(|(i, b)| (b.key.clone(), i)).collect();
         self.bands = bands;
     }

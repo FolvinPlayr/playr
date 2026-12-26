@@ -97,6 +97,9 @@ pub enum Action {
     RemovePlaylistNow(i64),
     YtRemoveNow(i64),
     MineRemoveNow(i64),
+    /// Delete Playr's own copy of yt-dlp or Deno (asks first).
+    RemoveTool(crate::installer::Tool),
+    RemoveToolNow(crate::installer::Tool),
 }
 
 /// Title and band of a queue item, for display.
@@ -179,7 +182,7 @@ pub fn yt_playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         ui.close();
     }
     ui.separator();
-    if ui.button("⟳  Sync now").on_hover_text("It also syncs by itself every 15 minutes, and when you open it").clicked() {
+    if ui.button("⟳  Sync now").clicked() {
         app.actions.push(Action::YtSync { id, quiet: false });
         ui.close();
     }
@@ -192,20 +195,12 @@ pub fn yt_playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         ui.close();
     }
     ui.separator();
-    let (rename_tip, remove_tip) = match (pl.spotify(), pl.editable) {
-        (Some(_), _) => ("Only in Playr", "Only from Playr: it stays on Spotify, and songs you downloaded stay in your folders"),
-        (None, true) => ("On YouTube too", "Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders"),
-        (None, false) => ("Only in Playr (it's not your playlist on YouTube)", "Only from Playr: it stays on YouTube, and songs you downloaded stay in your folders"),
-    };
+    let rename_tip = if pl.spotify().is_none() && pl.editable { "On YouTube too" } else { "Only in Playr" };
     if ui.button("✏  Rename playlist…").on_hover_text(rename_tip).clicked() {
         app.actions.push(Action::YtRename(id));
         ui.close();
     }
-    if ui
-        .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
-        .on_hover_text(remove_tip)
-        .clicked()
-    {
+    if ui.button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad())).clicked() {
         app.actions.push(Action::YtRemove(id));
         ui.close();
     }
@@ -242,7 +237,7 @@ pub fn mine_menu(app: &mut App, ui: &mut Ui, id: i64) {
         app.actions.push(Action::MineRename(id));
         ui.close();
     }
-    if ui.button(egui::RichText::new("✕  Remove mix").color(super::theme::bad())).on_hover_text("Your files stay").clicked() {
+    if ui.button(egui::RichText::new("✕  Remove mix").color(super::theme::bad())).clicked() {
         app.actions.push(Action::MineRemove(id));
         ui.close();
     }
@@ -289,11 +284,7 @@ pub fn track_menu(app: &mut App, ui: &mut Ui, ids: &[i64], list: Option<(&[i64],
         app.actions.push(Action::EditTags(ids.to_vec()));
         ui.close();
     }
-    if ui
-        .button(label("🌐  Fill tags online…", format!("🌐  Fill tags of {n} songs online…")))
-        .on_hover_text("Look up album, year, track number and genre, and review the changes before saving")
-        .clicked()
-    {
+    if ui.button(label("🌐  Fill tags online…", format!("🌐  Fill tags of {n} songs online…"))).clicked() {
         app.actions.push(Action::FillOnline(ids.to_vec()));
         ui.close();
     }
@@ -364,7 +355,7 @@ fn folder_submenu(app: &mut App, ui: &mut Ui, ids: &[i64], copy: bool) {
             if !seen.insert(f.path.to_lowercase()) {
                 continue;
             }
-            let name = if p.folders.len() > 1 { format!("{} › {}", p.name, folder_name(&f.path)) } else { p.name.clone() };
+            let name = if p.folders.len() > 1 { format!("{} › {}", p.name, crate::library::folder_name(&f.path)) } else { p.name.clone() };
             if ui.button(format!("📁  {name}")).on_hover_text(&f.path).clicked() {
                 app.actions.push(Action::Move { ids: ids.to_vec(), dest: Some(f.path.clone()), copy });
                 ui.close();
@@ -372,11 +363,11 @@ fn folder_submenu(app: &mut App, ui: &mut Ui, ids: &[i64], copy: bool) {
             any = true;
         }
     }
-    for f in &lib.snap.folders {
+    for f in &app.settings.library_folders.clone() {
         if !seen.insert(f.to_lowercase()) {
             continue;
         }
-        if ui.button(format!("♫  {}", folder_name(f))).on_hover_text(f).clicked() {
+        if ui.button(format!("♫  {}", crate::library::folder_name(f))).on_hover_text(f).clicked() {
             app.actions.push(Action::Move { ids: ids.to_vec(), dest: Some(f.clone()), copy });
             ui.close();
         }
@@ -389,10 +380,6 @@ fn folder_submenu(app: &mut App, ui: &mut Ui, ids: &[i64], copy: bool) {
         app.actions.push(Action::Move { ids: ids.to_vec(), dest: None, copy });
         ui.close();
     }
-}
-
-pub fn folder_name(path: &str) -> String {
-    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
 pub fn band_menu(app: &mut App, ui: &mut Ui, key: &str) {
@@ -467,7 +454,7 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
     } else {
         ui.menu_button("📂  Open folder", |ui| {
             for f in &pl.folders {
-                if ui.button(folder_name(&f.path)).on_hover_text(&f.path).clicked() {
+                if ui.button(crate::library::folder_name(&f.path)).on_hover_text(&f.path).clicked() {
                     app.actions.push(Action::OpenFolder(f.path.clone()));
                     ui.close();
                 }
@@ -475,7 +462,7 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
         });
         ui.menu_button("✕  Remove a folder", |ui| {
             for f in &pl.folders {
-                if ui.button(folder_name(&f.path)).on_hover_text(&f.path).clicked() {
+                if ui.button(crate::library::folder_name(&f.path)).on_hover_text(&f.path).clicked() {
                     app.actions.push(Action::RemovePlaylistFolder { id, path: f.path.clone() });
                     ui.close();
                 }
@@ -507,42 +494,32 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
     ui.separator();
     match lib.snap.yt_exports.get(&id) {
         Some(e) => {
-            ui.label(egui::RichText::new("⟳  Kept in sync with YouTube").size(12.0).color(super::theme::text_3()))
-                .on_hover_text("Songs added to the folder go up by themselves when they're found for sure; songs gone from it come off");
+            ui.label(egui::RichText::new("⟳  Kept in sync with YouTube").size(12.0).color(super::theme::text_3()));
             if let Some(note) = &e.note {
                 ui.add(egui::Label::new(egui::RichText::new(format!("⚠ {note}")).size(11.5).color(super::theme::warn())).wrap());
             }
-            if e.pending > 0
-                && ui
-                    .button(format!("▲  Songs not on YouTube yet ({})…", e.pending))
-                    .on_hover_text("The ones that weren't found for sure: check them and add them")
-                    .clicked()
-            {
+            if e.pending > 0 && ui.button(format!("▲  Songs not on YouTube yet ({})…", e.pending)).clicked() {
                 app.actions.push(Action::YtExport(id));
                 ui.close();
             }
-            if ui.button("📋  Copy YouTube link").on_hover_text("The playlist on YouTube it's kept in sync with").clicked() {
+            if ui.button("📋  Copy YouTube link").clicked() {
                 copy_link(app, ui, crate::ytplaylists::playlist_url(&e.yt_playlist_id));
                 ui.close();
             }
-            if ui.button("Stop syncing to YouTube").on_hover_text("The playlist stays on YouTube as it is").clicked() {
+            if ui.button("Stop syncing to YouTube").on_hover_text("The playlist stays on YouTube").clicked() {
                 app.actions.push(Action::YtStopExport(id));
                 ui.close();
             }
         }
         None => {
-            if ui.button("▲  Export to YouTube…").on_hover_text("Make a playlist of these songs on your YouTube account").clicked() {
+            if ui.button("▲  Export to YouTube…").clicked() {
                 app.actions.push(Action::YtExport(id));
                 ui.close();
             }
         }
     }
     ui.separator();
-    if ui
-        .button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad()))
-        .on_hover_text("The folders and their files are not touched")
-        .clicked()
-    {
+    if ui.button(egui::RichText::new("✕  Remove playlist").color(super::theme::bad())).clicked() {
         app.actions.push(Action::RemovePlaylist(id));
         ui.close();
     }
@@ -550,7 +527,7 @@ pub fn playlist_menu(app: &mut App, ui: &mut Ui, id: i64) {
 
 fn report(app: &mut App, r: crate::fileops::BatchResult, verb: &str) {
     if r.done > 0 {
-        app.toasts.success(format!("{verb} {}", plural(r.done as usize, "song")));
+        app.toasts.success(format!("{verb} {}", plural(r.done, "song")));
     }
     if let Some(first) = r.errors.first() {
         let more = if r.errors.len() > 1 { " …" } else { "" };
@@ -575,7 +552,7 @@ pub fn apply(app: &mut App, action: Action) {
             move |core| api::set_rating(core, ids, rating),
             move |app, _| {
                 app.toasts.success(match rating {
-                    Some(r) => format!("Rated {r}★ — your listening keeps fine-tuning it"),
+                    Some(r) => format!("Rated {r}★"),
                     None => "Back to automatic rating".into(),
                 })
             },
@@ -612,7 +589,7 @@ pub fn apply(app: &mut App, action: Action) {
                     "File name",
                     stem,
                     format!(".{}", t.ext),
-                    "Name files like “BAND NAME song name” and Playr groups them by band.",
+                    "",
                     "Rename",
                     super::dialogs::PromptKind::RenameTrack(id),
                 ));
@@ -673,13 +650,13 @@ pub fn apply(app: &mut App, action: Action) {
                     return;
                 }
                 if paths.len() > 1 {
-                    let name = folder_name(&paths[0]);
+                    let name = crate::library::folder_name(&paths[0]);
                     app.dialogs.push(Dialog::prompt(
                         "Name the playlist",
                         "Playlist name",
                         name,
                         String::new(),
-                        &format!("It combines {} folders and updates by itself when files change.", paths.len()),
+                        "",
                         "Create",
                         super::dialogs::PromptKind::NewPlaylist(paths),
                     ));
@@ -737,7 +714,7 @@ pub fn apply(app: &mut App, action: Action) {
                     "Name",
                     p.name.clone(),
                     String::new(),
-                    "Only the name in Playr changes — the folders keep their names.",
+                    "The folders keep their names.",
                     "Rename",
                     super::dialogs::PromptKind::RenamePlaylist(id),
                 ));
@@ -747,7 +724,7 @@ pub fn apply(app: &mut App, action: Action) {
             let name = app.lib.playlist(id).map(|p| p.name.clone()).unwrap_or_default();
             app.dialogs.push(Dialog::confirm(
                 format!("Remove “{name}”?"),
-                "The playlist disappears from Playr. Its folders and songs stay on your disk.".to_string(),
+                "Its folders and songs stay on your disk.".to_string(),
                 "Remove playlist",
                 true,
                 Action::RemovePlaylistNow(id),
@@ -767,11 +744,19 @@ pub fn apply(app: &mut App, action: Action) {
         }
         Action::ClearPlaylistImage(id) => app.run(move |core| api::set_playlist_image(core, id, None), |_, _| {}),
         Action::Download(item) => super::dialogs::open_download(app, item),
-        Action::Rescan => app.run(|core| api::rescan(core), |app, r| {
+        Action::Rescan => app.run(api::rescan, |app, r| {
             app.toasts.success(format!("Scan finished — {} songs ({} new, {} removed)", r.total, r.added, r.removed));
         }),
         Action::ResetStatsNow(ids) => app.run(move |core| api::reset_stats(core, ids), |app, _| app.toasts.success("Stats reset")),
         Action::DeleteNow(ids) => app.run(move |core| api::delete_tracks(core, ids), |app, r| report(app, r, "Deleted")),
+        Action::RemoveTool(tool) => {
+            let note = super::install::removal_note(app, tool);
+            app.dialogs.push(Dialog::confirm(format!("Remove Playr's copy of {}?", tool.name()), note, "Remove", true, Action::RemoveToolNow(tool)));
+        }
+        Action::RemoveToolNow(tool) => app.run(move |core| api::remove_tool(core, tool), move |app, ()| {
+            app.toasts.success(format!("Removed Playr's copy of {}", tool.name()));
+            super::settings_view::check_tools(app);
+        }),
         Action::RemoveLibraryFolderNow(path) => app.run(move |core| api::remove_library_folder(core, path), |app, s| app.set_settings(s)),
         Action::RemovePlaylistNow(id) => app.run(move |core| api::remove_playlist(core, id), move |app, _| {
             if app.route == Route::Playlist(id) {
@@ -831,7 +816,7 @@ pub fn apply(app: &mut App, action: Action) {
             let from = if pl.is_some_and(|p| p.spotify().is_some()) { "Spotify" } else { "YouTube" };
             app.dialogs.push(Dialog::confirm(
                 format!("Remove “{name}”?"),
-                format!("It's only removed from Playr: the playlist stays on {from}, and songs you downloaded stay in your folders."),
+                format!("It stays on {from}, and songs you downloaded stay in your folders."),
                 "Remove",
                 true,
                 Action::YtRemoveNow(id),
@@ -882,7 +867,7 @@ pub fn apply(app: &mut App, action: Action) {
             let name = app.lib.snap.my_playlist(id).map(|p| p.name.clone()).unwrap_or_default();
             app.dialogs.push(Dialog::confirm(
                 format!("Remove “{name}”?"),
-                "The mix disappears from Playr. The songs themselves stay in your library.".to_string(),
+                "The songs stay in your library.".to_string(),
                 "Remove mix",
                 true,
                 Action::MineRemoveNow(id),
@@ -909,7 +894,7 @@ pub fn apply(app: &mut App, action: Action) {
 
 pub fn create_playlist(app: &mut App, paths: Vec<String>, name: Option<String>) {
     app.run(move |core| api::add_playlist(core, paths, true, name), |app, id| {
-        app.toasts.success("Folder playlist added — it updates by itself when files change");
+        app.toasts.success("Folder playlist added");
         app.go(Route::Playlist(id));
     });
 }

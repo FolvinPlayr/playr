@@ -171,12 +171,11 @@ fn fit_window(app: &mut App, height: f32) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
-    let margin = (10 + super::skin::pad()) as f32;
+    let margin = 10.0;
     let mut content_h = 0.0;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(egui::Margin::same(margin as i8)))
         .show(ui, |ui| {
-            super::skin::panel_board(ui, egui::Margin::same(margin as i8));
             let top = ui.cursor().top();
             header(app, ui, margin);
             ui.add_space(2.0);
@@ -189,8 +188,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if app.prefs.viz_open {
                 ui.add_space(6.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), VIZ_H), Sense::click());
-                super::viz::backdrop(ui, rect);
-                super::viz::draw(app, ui, rect.shrink(6.0));
+                ui.painter().rect_filled(rect, 6, theme::bg());
+                super::viz::draw(app, ui, rect, super::vizgl::Place::Main);
                 super::viz::clicks(app, resp);
             }
             // The panel fills the window, so measure where the content ended, not the panel.
@@ -199,7 +198,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     fit_window(app, content_h + 2.0 * margin);
 }
 
-/// Cover, title, and band with Save / Identify Song; ⋯ (visualizer, find in queue) and back to
+/// Cover, title, and band with Save and ⋯ (or Identify Song); ⋯ (visualizer, find in queue) and back to
 /// the full window. Keep-on-top is a small pin in the corner above them.
 fn header(app: &mut App, ui: &mut Ui, margin: f32) {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
@@ -219,8 +218,7 @@ fn header(app: &mut App, ui: &mut Ui, margin: f32) {
     let radius = theme::radius().min(5);
     let Some(item) = app.player.current().map(|q| q.item.clone()) else {
         widgets::placeholder(ui, art, "", radius);
-        widgets::clipped_text(ui, text.with_max_y(row.center().y + 1.0), "Nothing playing", FontId::proportional(14.0), theme::text_2());
-        widgets::clipped_text(ui, text.with_min_y(row.center().y + 1.0), "Pick a band and press shuffle", FontId::proportional(12.0), theme::text_3());
+        widgets::clipped_text(ui, text, "Nothing playing", FontId::proportional(14.0), theme::text_2());
         return;
     };
     let (key, seed) = playerbar::current_art(app).unwrap_or_default();

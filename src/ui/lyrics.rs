@@ -156,7 +156,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         State::Missing => {
             note(ui, "No lyrics found for this song.");
-            ui.label(RichText::new("Playr looks for a .lrc file next to the song, then in LRCLIB, NetEase Cloud Music and YouTube Music, and last listens to the song to recognise it.").size(11.5).color(theme::text_3()));
             ui.add_space(6.0);
             look_again(app, ui, query, "🔍  Look again");
         }
@@ -181,7 +180,7 @@ fn note(ui: &mut Ui, text: &str) {
 }
 
 fn look_again(app: &mut App, ui: &mut Ui, query: Query, label: &str) {
-    if ui.button(label).on_hover_text("Look the lyrics up online again").clicked() {
+    if ui.button(label).clicked() {
         if let Some(key) = app.lyrics.key.clone() {
             load(app, key, query, true);
         }
@@ -205,7 +204,7 @@ fn words(app: &mut App, ui: &mut Ui, l: &Lyrics) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("lyrics").show(ui, |ui| {
         ui.add_space(6.0);
         if l.instrumental && l.plain.is_empty() {
-            ui.label(RichText::new("♪  Instrumental — no words to sing along to").color(theme::text_2()));
+            ui.label(RichText::new("♪  Instrumental").color(theme::text_2()));
         } else if l.lines.is_empty() {
             ui.label(RichText::new(&l.plain).size(14.0).color(theme::text_2()));
         } else {

@@ -9,11 +9,13 @@ use crate::audio::{AudioEvent, Engine, Source, StreamInfo};
 use crate::history::{OnlineMeta, PlaySession};
 use crate::model::Library;
 use crate::radio::Station;
+use crate::stats::Outcome;
 use crate::{db, history, radio, util, youtube};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_VOLUME: f32 = 3.0;
@@ -155,8 +157,8 @@ struct Saved {
 enum Pending {
     /// Resolving an online song (yt-dlp) on a worker thread.
     Online { seq: u64, rx: mpsc::Receiver<Result<youtube::PlaySource, String>>, start: f64, play: bool },
-    /// Finding a station's stream (yt-dlp for live videos): its address, and whether ffmpeg reads it.
-    Station { seq: u64, rx: mpsc::Receiver<Result<(String, bool), String>>, play: bool },
+    /// Finding the address of a station's stream (yt-dlp for live videos).
+    Station { seq: u64, rx: mpsc::Receiver<Result<String, String>>, play: bool },
 }
 
 /// Tries at a station that dropped out, before giving up.
@@ -166,6 +168,13 @@ const STATION_STALL: Duration = Duration::from_secs(20);
 /// YouTube radio and the Mixes n' Radio mixes go on without end: more songs are fetched when
 /// fewer than this many are left.
 const RADIO_LOW: usize = 5;
+/// The same for a mix: earlier, as its queue is there to be looked through (and finding its new
+/// songs takes a few seconds).
+const MIX_LOW: usize = 15;
+/// When no more songs could be had, they're asked for again after this long…
+const MORE_RETRY: Duration = Duration::from_secs(60);
+/// …or this, when the queue is at its end waiting for them.
+const MORE_RETRY_WAITING: Duration = Duration::from_secs(10);
 
 /// The queue set aside while a radio plays.
 struct Parked {
@@ -186,13 +195,42 @@ struct SavedParked {
     shuffle: bool,
 }
 
-/// More songs of a YouTube radio or a mix on their way (and the radio's next token).
+/// More songs of a YouTube radio or a mix, and the radio's next token.
+type MoreSongs = Result<(Vec<Item>, Option<String>), String>;
+
+/// More songs of a YouTube radio or a mix on their way.
 struct RadioMore {
-    rx: mpsc::Receiver<Result<(Vec<Item>, Option<String>), String>>,
+    rx: mpsc::Receiver<MoreSongs>,
+}
+
+type Write = Box<dyn FnOnce(&Core) + Send>;
+
+/// The player's database writes (listens, heartbeats, the saved queue), done one after another
+/// on a thread of its own: in the order they were made, so an older heartbeat or queue never
+/// lands after a newer one.
+struct Writer {
+    tx: mpsc::Sender<Write>,
+    thread: JoinHandle<()>,
+}
+
+impl Writer {
+    fn start(core: Arc<Core>) -> Writer {
+        let (tx, rx) = mpsc::channel::<Write>();
+        let thread = std::thread::Builder::new()
+            .name("player-db".into())
+            .spawn(move || {
+                for write in rx {
+                    write(&core);
+                }
+            })
+            .expect("spawn player writer thread");
+        Writer { tx, thread }
+    }
 }
 
 pub struct Player {
     core: Arc<Core>,
+    writer: Option<Writer>,
     pub engine: Engine,
     lib: Arc<Library>,
     pub queue: Vec<QItem>,
@@ -230,6 +268,8 @@ pub struct Player {
     radio_token: Option<String>,
     /// Fetching more radio songs failed then (wait before trying again).
     radio_failed: Option<Instant>,
+    /// The last song is over (or was skipped) before more came: go on as soon as they do.
+    waiting_more: bool,
     /// The queue from before the radio was turned on.
     parked: Option<Parked>,
     last_radio: Option<Station>,
@@ -238,8 +278,8 @@ pub struct Player {
 impl Player {
     pub fn new(core: Arc<Core>, waker: impl Fn() + Send + Sync + 'static) -> Player {
         let engine = Engine::new(waker);
-        engine.set_ffmpeg(core.tools.read().ffmpeg.clone());
         Player {
+            writer: Some(Writer::start(core.clone())),
             core,
             engine,
             lib: Arc::new(Library::default()),
@@ -270,6 +310,7 @@ impl Player {
             radio_more: None,
             radio_token: None,
             radio_failed: None,
+            waiting_more: false,
             parked: None,
             last_radio: None,
         }
@@ -281,6 +322,13 @@ impl Player {
 
     fn error(&mut self, msg: impl Into<String>) {
         self.notices.push(Notice::Error(msg.into()));
+    }
+
+    /// Queues a database write (see `Writer`).
+    fn write(&self, write: impl FnOnce(&Core) + Send + 'static) {
+        if let Some(w) = &self.writer {
+            let _ = w.tx.send(Box::new(write));
+        }
     }
 
     pub fn current(&self) -> Option<&QItem> {
@@ -381,7 +429,9 @@ impl Player {
     // -----------------------------------------------------------------------------------------
     // Sessions
 
-    fn start_session(&mut self, manual: bool) {
+    /// Starts a listening session for the current song, playing from `at` seconds in (what
+    /// came before that isn't heard this time).
+    fn start_session(&mut self, manual: bool, at: f64) {
         let Some(item) = self.current().map(|q| q.item.clone()) else { return };
         if item.is_station() {
             return;
@@ -392,7 +442,7 @@ impl Player {
             context: self.context.as_ref().map(|c| c.key()),
             started_at: util::now(),
             covered: None,
-            last_pos: 0.0,
+            last_pos: at,
         });
     }
 
@@ -425,7 +475,7 @@ impl Player {
         s.last_pos = pos;
     }
 
-    fn payload(&self, s: &Session, outcome: &str) -> PlaySession {
+    fn payload(&self, s: &Session, outcome: Outcome) -> PlaySession {
         let (listened, total) = match &s.covered {
             Some(c) => (c.iter().map(|&v| v as f64).sum::<f64>(), c.len() as f64),
             None => (0.0, 0.0),
@@ -453,23 +503,22 @@ impl Player {
             listened,
             duration: total,
             fraction,
-            outcome: outcome.into(),
+            outcome,
             manual: s.manual,
             context: s.context.clone(),
         }
     }
 
-    /// Ends the current listening session: "complete", "skip" or "stop".
-    fn finish_session(&mut self, outcome: &str) {
+    /// Ends the current listening session.
+    fn finish_session(&mut self, outcome: Outcome) {
         self.track_progress();
         let Some(s) = self.session.take() else { return };
         if s.covered.is_none() {
             return;
         }
         let payload = self.payload(&s, outcome);
-        let core = self.core.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = history::record(&core, &payload) {
+        self.write(move |core| {
+            if let Err(e) = history::record(core, &payload) {
                 eprintln!("record_play failed: {e:#}");
             }
         });
@@ -482,6 +531,7 @@ impl Player {
         self.retry = None;
         self.station_retry = None;
         self.stalled_since = None;
+        self.waiting_more = false;
         self.index = Some(index);
         let Some(item) = self.current().map(|q| q.item.clone()) else { return };
         self.load_seq += 1;
@@ -530,8 +580,7 @@ impl Player {
                 self.pending = Some(Pending::Station { seq: self.load_seq, rx, play });
             }
         }
-        self.start_session(manual);
-        self.dirty = true;
+        self.start_session(manual, start);
         self.changed_queue();
     }
 
@@ -578,9 +627,9 @@ impl Player {
                 self.pending = None;
                 if seq == self.load_seq {
                     match result {
-                        Ok((url, ffmpeg)) => {
+                        Ok(url) => {
                             let play = play && self.status != Status::Paused;
-                            self.engine_token = self.engine.load(Source::Live { url, headers: Vec::new(), ffmpeg }, 0.0, play);
+                            self.engine_token = self.engine.load(Source::Live { url, headers: Vec::new() }, 0.0, play);
                             self.status = if play { Status::Playing } else { Status::Paused };
                         }
                         Err(e) => {
@@ -696,9 +745,8 @@ impl Player {
             self.last_heartbeat = Instant::now();
             if let Some(s) = &self.session {
                 if s.covered.is_some() {
-                    let payload = self.payload(s, "stop");
-                    let core = self.core.clone();
-                    std::thread::spawn(move || history::heartbeat(&core, Some(payload)));
+                    let payload = self.payload(s, Outcome::Stop);
+                    self.write(move |core| history::heartbeat(core, Some(payload)));
                 }
             }
         }
@@ -727,33 +775,7 @@ impl Player {
                         // Nothing more to be had right now: ask again in a while.
                         self.radio_failed = Some(Instant::now());
                     }
-                    let have: HashSet<String> = self
-                        .queue
-                        .iter()
-                        .filter_map(|q| match &q.item {
-                            Item::Online(o) => Some(o.video_id.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    let lib = self.lib.clone();
-                    let new: Vec<QItem> = songs
-                        .into_iter()
-                        .filter(|i| !matches!(i, Item::Online(o) if have.contains(&o.video_id)))
-                        .map(|i| match i {
-                            Item::Online(o) => match lib.snap.local_copy(&o) {
-                                Some(id) => Item::Local { id },
-                                None => Item::Online(o),
-                            },
-                            other => other,
-                        })
-                        .collect::<Vec<Item>>()
-                        .into_iter()
-                        .map(|i| self.new_item(i))
-                        .collect();
-                    if !new.is_empty() {
-                        self.queue.extend(new);
-                        self.changed_queue();
-                    }
+                    self.append_more(songs);
                 }
                 Ok(Err(e)) => {
                     self.radio_more = None;
@@ -761,12 +783,92 @@ impl Player {
                     eprintln!("radio: couldn't get more songs: {e}");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.radio_more = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.radio_more = None;
+                    self.radio_failed = Some(Instant::now());
+                }
             }
             return;
         }
+        let low = if matches!(self.context.as_ref().map(|c| &c.kind), Some(Ctx::Made { .. })) { MIX_LOW } else { RADIO_LOW };
         let left = self.index.map_or(0, |i| self.queue.len().saturating_sub(i + 1));
-        if left >= RADIO_LOW || self.radio_failed.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        if left < low {
+            self.fetch_more();
+        }
+    }
+
+    /// The songs that came for a radio or a mix, at the end of the queue (the online ones that
+    /// are there already left out).
+    fn append_more(&mut self, songs: Vec<Item>) {
+        let have: HashSet<String> = self
+            .queue
+            .iter()
+            .filter_map(|q| match &q.item {
+                Item::Online(o) => Some(o.video_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let lib = self.lib.clone();
+        let new: Vec<QItem> = songs
+            .into_iter()
+            .filter(|i| !matches!(i, Item::Online(o) if have.contains(&o.video_id)))
+            .map(|i| match i {
+                Item::Online(o) => match lib.snap.local_copy(&o) {
+                    Some(id) => Item::Local { id },
+                    None => Item::Online(o),
+                },
+                other => other,
+            })
+            .map(|i| self.new_item(i))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.queue.extend(new);
+        self.changed_queue();
+        if self.waiting_more {
+            if let Some(i) = self.index.filter(|i| i + 1 < self.queue.len()) {
+                self.finish_session(Outcome::Skip);
+                self.load(i + 1, false, true, 0.0);
+            }
+        }
+    }
+
+    /// The queue goes on without end: a mix, or YouTube radio (unless YouTube turns us away).
+    fn endless(&self) -> bool {
+        match self.context.as_ref().map(|c| &c.kind) {
+            Some(Ctx::Made { .. }) => true,
+            Some(Ctx::Radio { .. }) => !self.core.yt.turned_away(),
+            _ => false,
+        }
+    }
+
+    /// The queue is at its end and goes on as soon as more songs come.
+    pub fn waiting_for_more(&self) -> bool {
+        self.waiting_more
+    }
+
+    /// The queue was scrolled to its end: when it's a mix's, more of it now.
+    pub fn scrolled_to_end(&mut self) {
+        if matches!(self.context.as_ref().map(|c| &c.kind), Some(Ctx::Made { .. })) && self.radio_more.is_none() {
+            self.fetch_more();
+        }
+    }
+
+    /// More songs were added to a mix on its page: when it's the one playing, they go on its
+    /// queue too.
+    pub fn mix_grew(&mut self, id: &str, songs: &[Item]) {
+        if !matches!(self.context.as_ref().map(|c| &c.kind), Some(Ctx::Made { id: playing }) if playing == id) {
+            return;
+        }
+        let new = songs.iter().filter(|s| !self.queue.iter().any(|q| q.item == **s)).cloned().collect();
+        self.append_more(new);
+    }
+
+    /// Asks for more songs of the radio or mix playing (not again right after that failed).
+    fn fetch_more(&mut self) {
+        let wait = if self.waiting_more { MORE_RETRY_WAITING } else { MORE_RETRY };
+        if self.radio_failed.is_some_and(|at| at.elapsed() < wait) {
             return;
         }
         let (list, video) = match self.context.as_ref().map(|c| c.kind.clone()) {
@@ -850,11 +952,11 @@ impl Player {
     /// Sets the queue aside (not when a radio already plays: the queue from before it stays).
     fn park(&mut self) {
         if self.on_radio() {
-            self.finish_session("skip");
+            self.finish_session(Outcome::Skip);
             return;
         }
         let position = self.position();
-        self.finish_session("stop");
+        self.finish_session(Outcome::Stop);
         self.parked = (!self.queue.is_empty()).then(|| Parked {
             queue: std::mem::take(&mut self.queue),
             index: self.index,
@@ -925,7 +1027,7 @@ impl Player {
         if !self.on_radio() {
             return;
         }
-        self.finish_session("skip");
+        self.finish_session(Outcome::Skip);
         self.radio_more = None;
         self.radio_token = None;
         let Some(p) = self.parked.take() else {
@@ -991,9 +1093,10 @@ impl Player {
         if items.is_empty() {
             return;
         }
-        self.finish_session("skip");
+        self.finish_session(Outcome::Skip);
         self.radio_token = None;
         self.radio_more = None;
+        self.radio_failed = None;
         // Something else chosen to play while the radio is on: the queue set aside is let go.
         self.parked = None;
         let mut context = context;
@@ -1120,7 +1223,7 @@ impl Player {
         let Some(i) = self.index.filter(|&i| i < self.queue.len()) else {
             return self.play_items(vec![item], Some(0), false, Some(Context::new(Ctx::Online, "YouTube Music")), true);
         };
-        self.finish_session("skip");
+        self.finish_session(Outcome::Skip);
         let q = self.new_item(item);
         self.queue.insert(i + 1, q);
         self.changed_queue();
@@ -1135,7 +1238,7 @@ impl Player {
             return;
         }
         if self.repeat == Repeat::One {
-            self.finish_session("complete");
+            self.finish_session(Outcome::Complete);
             let i = self.index.unwrap_or(0);
             self.load(i, false, true, 0.0);
             return;
@@ -1157,9 +1260,20 @@ impl Player {
         }
         let mut i = self.index.map(|i| i + 1).unwrap_or(0);
         if i >= self.queue.len() {
+            if self.repeat != Repeat::All && self.endless() {
+                // More songs are on their way: it goes on once they're here.
+                if auto {
+                    self.finish_session(Outcome::Complete);
+                    self.resume_from_start();
+                } else {
+                    self.info("Getting more songs…");
+                }
+                self.waiting_more = true;
+                return;
+            }
             if self.repeat != Repeat::All {
                 if auto {
-                    self.finish_session("complete");
+                    self.finish_session(Outcome::Complete);
                     self.resume_from_start();
                 } else {
                     self.info("That was the last song in the queue.");
@@ -1176,7 +1290,7 @@ impl Player {
             }
             i = 0;
         }
-        self.finish_session(if auto { "complete" } else { "skip" });
+        self.finish_session(if auto { Outcome::Complete } else { Outcome::Skip });
         self.load(i, false, true, 0.0);
     }
 
@@ -1197,11 +1311,12 @@ impl Player {
             self.seek(0.0);
             return;
         }
-        self.finish_session("skip");
+        self.finish_session(Outcome::Skip);
         self.load(i - 1, true, true, 0.0);
     }
 
     pub fn play(&mut self) {
+        self.waiting_more = false;
         let Some(i) = self.index.filter(|&i| i < self.queue.len()) else {
             if !self.lib.tracks().is_empty() {
                 self.shuffle_all();
@@ -1215,7 +1330,8 @@ impl Player {
             return;
         }
         if self.session.is_none() {
-            self.start_session(false);
+            let at = self.position();
+            self.start_session(false, at);
         }
         if self.pending.is_some() {
             self.status = Status::Loading;
@@ -1234,6 +1350,7 @@ impl Player {
     }
 
     pub fn pause(&mut self) {
+        self.waiting_more = false;
         self.engine.pause();
         if matches!(self.status, Status::Playing | Status::Loading) {
             self.status = Status::Paused;
@@ -1323,14 +1440,11 @@ impl Player {
         if i >= self.queue.len() {
             return;
         }
-        self.finish_session("skip");
+        self.finish_session(Outcome::Skip);
         self.load(i, true, true, 0.0);
     }
 
     pub fn remove_at(&mut self, i: usize) {
-        if i >= self.queue.len() {
-            return;
-        }
         if self.on_radio() {
             let Some(p) = self.parked.as_mut() else { return };
             if i >= p.queue.len() {
@@ -1351,8 +1465,11 @@ impl Player {
             self.changed_queue();
             return;
         }
+        if i >= self.queue.len() {
+            return;
+        }
         if Some(i) == self.index {
-            self.finish_session("skip");
+            self.finish_session(Outcome::Skip);
             self.queue.remove(i);
             if self.queue.is_empty() {
                 self.stop();
@@ -1412,7 +1529,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
-        self.finish_session("stop");
+        self.finish_session(Outcome::Stop);
         self.engine.stop();
         self.engine_token = 0;
         self.pending = None;
@@ -1422,16 +1539,15 @@ impl Player {
         self.context = None;
         self.parked = None;
         self.radio_more = None;
+        self.waiting_more = false;
         self.changed_queue();
     }
 
     // -----------------------------------------------------------------------------------------
     // Persistence
 
-    fn persist(&mut self) {
-        self.dirty = false;
-        self.last_persist = Instant::now();
-        let saved = Saved {
+    fn saved(&self) -> Saved {
+        Saved {
             items: self.queue.iter().take(5000).map(|q| q.item.clone()).collect(),
             index: self.index.map(|i| i as i64).unwrap_or(-1),
             position: self.position(),
@@ -1447,10 +1563,14 @@ impl Player {
                 shuffle: p.shuffle,
             }),
             last_radio: self.last_radio.clone(),
-        };
-        let Ok(json) = serde_json::to_string(&saved) else { return };
-        let core = self.core.clone();
-        std::thread::spawn(move || {
+        }
+    }
+
+    fn persist(&mut self) {
+        self.dirty = false;
+        self.last_persist = Instant::now();
+        let Ok(json) = serde_json::to_string(&self.saved()) else { return };
+        self.write(move |core| {
             let _ = db::kv_set(&core.db.lock(), "player", &json);
         });
     }
@@ -1467,23 +1587,14 @@ impl Player {
         self.shuffle = saved.shuffle;
         self.apply_volume();
         self.last_radio = saved.last_radio;
+        let lib = self.lib.clone();
         if let Some(p) = saved.parked {
-            let lib = self.lib.clone();
-            let cur = usize::try_from(p.index).ok().and_then(|i| p.items.get(i)).cloned();
-            let items: Vec<Item> = p.items.into_iter().filter(|i| !matches!(i, Item::Local { id } if lib.track(*id).is_none())).collect();
-            if !items.is_empty() {
-                let index = cur.and_then(|c| items.iter().position(|i| *i == c)).unwrap_or(0);
+            if let Some((items, index)) = still_present(&lib, p.items, p.index) {
                 let queue = items.into_iter().map(|i| self.new_item(i)).collect();
                 self.parked = Some(Parked { queue, index: Some(index), position: p.position.max(0.0), context: p.context, shuffle: p.shuffle, original: None });
             }
         }
-        let cur = usize::try_from(saved.index).ok().and_then(|i| saved.items.get(i)).cloned();
-        let lib = self.lib.clone();
-        let items: Vec<Item> = saved.items.into_iter().filter(|i| !matches!(i, Item::Local { id } if lib.track(*id).is_none())).collect();
-        if items.is_empty() {
-            return;
-        }
-        let index = cur.and_then(|c| items.iter().position(|i| *i == c)).unwrap_or(0);
+        let Some((items, index)) = still_present(&lib, saved.items, saved.index) else { return };
         self.queue = items.into_iter().map(|i| self.new_item(i)).collect();
         self.index = Some(index);
         self.context = saved.context;
@@ -1500,36 +1611,32 @@ impl Player {
     /// Saves the session when the app closes.
     pub fn shutdown(&mut self) {
         self.track_progress();
-        self.persist_now();
+        // Let the writes still queued land first, then save the latest state right here.
+        if let Some(w) = self.writer.take() {
+            drop(w.tx);
+            let _ = w.thread.join();
+        }
+        if let Ok(json) = serde_json::to_string(&self.saved()) {
+            let _ = db::kv_set(&self.core.db.lock(), "player", &json);
+        }
         if let Some(s) = &self.session {
             if s.covered.is_some() {
-                history::heartbeat(&self.core, Some(self.payload(s, "stop")));
+                history::heartbeat(&self.core, Some(self.payload(s, Outcome::Stop)));
             }
         }
     }
+}
 
-    fn persist_now(&mut self) {
-        let saved = Saved {
-            items: self.queue.iter().take(5000).map(|q| q.item.clone()).collect(),
-            index: self.index.map(|i| i as i64).unwrap_or(-1),
-            position: self.position(),
-            context: self.context.clone(),
-            shuffle: self.shuffle,
-            repeat: self.repeat,
-            volume: self.volume,
-            parked: self.parked.as_ref().map(|p| SavedParked {
-                items: p.queue.iter().take(5000).map(|q| q.item.clone()).collect(),
-                index: p.index.map(|i| i as i64).unwrap_or(-1),
-                position: p.position,
-                context: p.context.clone(),
-                shuffle: p.shuffle,
-            }),
-            last_radio: self.last_radio.clone(),
-        };
-        if let Ok(json) = serde_json::to_string(&saved) {
-            let _ = db::kv_set(&self.core.db.lock(), "player", &json);
-        }
+/// The saved queue `items` that are still there to play (a file may have gone since), and where
+/// the song at `index` is among them.
+fn still_present(lib: &Library, items: Vec<Item>, index: i64) -> Option<(Vec<Item>, usize)> {
+    let cur = usize::try_from(index).ok().and_then(|i| items.get(i)).cloned();
+    let items: Vec<Item> = items.into_iter().filter(|i| !matches!(i, Item::Local { id } if lib.track(*id).is_none())).collect();
+    if items.is_empty() {
+        return None;
     }
+    let at = cur.and_then(|c| items.iter().position(|i| *i == c)).unwrap_or(0);
+    Some((items, at))
 }
 
 fn live_ids(lib: &Library, ctx: &Context) -> Option<Vec<i64>> {
@@ -1569,5 +1676,44 @@ pub fn fastrand(n: usize) -> usize {
         0
     } else {
         (next_rand() % n as u64) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mix whose queue is at its end goes on by itself once more songs come, whether its last
+    /// song was skipped or ended; pausing meanwhile leaves it paused. Plays muted:
+    /// `PLAYR_DATA_DIR=<copy> cargo test live_mix_end -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_mix_end() {
+        assert!(std::env::var_os("PLAYR_DATA_DIR").is_some(), "use a copied profile");
+        let core = Core::init().unwrap();
+        crate::library::refresh(&core).unwrap();
+        let mix = crate::mixes::load(&core).unwrap().bands.remove(0);
+        let mine = mix.items.iter().find(|i| matches!(i, Item::Local { .. })).unwrap().clone();
+        let mut p = Player::new(core.clone(), || {});
+        p.set_library(Arc::new(Library::new(core.snapshot.read().clone())));
+        p.set_volume(0.0);
+        for (ended, pause) in [(false, false), (true, false), (true, true)] {
+            p.play_items(vec![mine.clone()], None, false, Some(Context::new(Ctx::Made { id: mix.id() }, mix.title())), true);
+            if ended { p.next_auto() } else { p.next() }
+            assert!(p.waiting_for_more());
+            if pause {
+                p.pause();
+            }
+            let start = Instant::now();
+            while p.queue.len() < 2 && start.elapsed() < Duration::from_secs(20) {
+                p.tick();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("ended {ended}, paused {pause}: {} songs after {:.1} s, at {:?}", p.queue.len(), start.elapsed().as_secs_f64(), p.index);
+            assert!(p.queue.len() > 1);
+            assert_eq!((p.index, p.waiting_for_more()), (Some(if pause { 0 } else { 1 }), false));
+            assert_eq!(p.status == Status::Paused, pause);
+        }
+        p.stop();
     }
 }

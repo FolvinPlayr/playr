@@ -7,12 +7,9 @@ use std::path::Path;
 
 pub const THUMB_SIZE: u32 = 160;
 
-fn cover_bytes(core: &Core, path: &Path) -> Option<Vec<u8>> {
-    if let Some((data, _)) = tags::read_cover(path) {
-        return Some(data);
-    }
-    let ffmpeg = core.tools.read().ffmpeg.clone()?;
-    tags::extract_frame(&ffmpeg, path)
+/// A song's own cover, or a picture out of its video.
+pub fn embedded_or_frame(path: &Path) -> Option<Vec<u8>> {
+    tags::read_cover(path).map(|(data, _)| data).or_else(|| tags::extract_frame(path))
 }
 
 fn make_thumb(data: &[u8], size: u32) -> Option<Vec<u8>> {
@@ -35,7 +32,7 @@ pub fn track_cover(core: &Core, id: i64, thumb: bool) -> Option<Vec<u8>> {
     let track = snap.index.get(&id).map(|&i| &snap.tracks[i])?;
     let path = Path::new(&track.path).to_path_buf();
     if !thumb {
-        return cover_bytes(core, &path);
+        return embedded_or_frame(&path);
     }
     let dir = core.cache_dir.join("thumbs");
     let cached = dir.join(format!("{}_{}.jpg", id, track.mtime));
@@ -48,7 +45,7 @@ pub fn track_cover(core: &Core, id: i64, thumb: bool) -> Option<Vec<u8>> {
         return None;
     }
     let _ = std::fs::create_dir_all(&dir);
-    match cover_bytes(core, &path).and_then(|data| make_thumb(&data, THUMB_SIZE)) {
+    match embedded_or_frame(&path).and_then(|data| make_thumb(&data, THUMB_SIZE)) {
         Some(t) => {
             let _ = std::fs::write(&cached, &t);
             Some(t)
@@ -82,15 +79,7 @@ pub fn web_image(core: &Core, url: &str) -> Option<Vec<u8>> {
     if let Ok(data) = std::fs::read(&file) {
         return Some(data);
     }
-    let data = crate::youtube::agent()
-        .get(url)
-        .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(8 * 1024 * 1024)
-        .read_to_vec()
-        .ok()?;
+    let data = crate::net::get_bytes(url, 8 * 1024 * 1024).ok()?;
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(&file, &data);
     Some(data)

@@ -1,18 +1,18 @@
-//! YouTube Music: search, streaming (through a local byte-range proxy) and downloading.
+//! YouTube Music: search, streaming and downloading.
 //!
 //! * Search talks to YouTube Music's own web API, which is fast (~0.5 s).
-//! * Playback asks yt-dlp for the audio stream URL once, then the `media://` protocol proxies
-//!   the audio in small byte ranges (YouTube throttles anything else).
+//! * Playback asks yt-dlp for the audio stream URL once; the audio engine then streams it in
+//!   byte ranges (`audio::http`), as YouTube throttles anything else.
 //! * Downloads reuse the resolved stream, so saving a song you're listening to is quick.
 
 use crate::app_state::Core;
 use crate::jobs::JobHandle;
-use crate::{library, naming, settings, tags, tools, util};
+use crate::{convert, library, naming, net, tags, tools, util};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,23 +23,12 @@ use std::time::{Duration, Instant};
 const YTM_SEARCH: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YTM_BROWSE: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YTM_CLIENT_VERSION: &str = "1.20241127.01.00";
-const BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PARAMS_SONGS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 const PARAMS_VIDEOS: &str = "EgWKAQIQAWoMEA4QChADEAQQCRAF";
 /// The "Community playlists" chip on YouTube Music's search page.
 const PARAMS_PLAYLISTS: &str = "EgeKAQQoAEABahAQBRAJEAoQAxAEEBAQFRAR";
 /// Bytes per proxied request. YouTube serves ranged requests at full speed.
 const DOWNLOAD_CHUNK: u64 = 4 * 1024 * 1024;
-
-pub fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .user_agent(BROWSER_UA)
-        .build()
-        .into()
-}
 
 pub fn valid_video_id(id: &str) -> bool {
     id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -48,8 +37,7 @@ pub fn valid_video_id(id: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Search
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SearchResult {
     pub video_id: String,
     pub title: String,
@@ -62,15 +50,12 @@ pub struct SearchResult {
     pub thumbnail: Option<String>,
     /// Large image suitable as cover art.
     pub thumbnail_large: Option<String>,
-    /// "song" or "video"
-    pub kind: String,
     /// Extra line for videos, e.g. "1.2M views".
     pub extra: Option<String>,
 }
 
 /// A playlist found by a search.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct PlaylistResult {
     pub list_id: String,
     pub title: String,
@@ -207,7 +192,6 @@ fn parse_item(item: &Value, kind: &str) -> Option<SearchResult> {
         duration_text,
         thumbnail,
         thumbnail_large,
-        kind: kind.into(),
         extra,
     })
 }
@@ -233,7 +217,7 @@ pub(crate) fn ytm_context() -> Value {
 
 /// Calls YouTube Music's own web API, the way its website does.
 fn ytm_post(url: &str, body: &Value, what: &str) -> Result<Value> {
-    let mut resp = agent()
+    let mut resp = net::agent()
         .post(url)
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
@@ -448,7 +432,6 @@ fn search_ytdlp(ytdlp: &Path, query: &str) -> Result<Vec<SearchResult>> {
                     duration_text: e["duration_string"].as_str().map(str::to_string),
                     thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")),
                     thumbnail_large: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
-                    kind: "video".into(),
                     extra: None,
                     video_id: id,
                 }
@@ -465,21 +448,29 @@ fn search_ytdlp(ytdlp: &Path, query: &str) -> Result<Vec<SearchResult>> {
 #[derive(Debug, Clone)]
 pub struct YtDlp {
     pub path: PathBuf,
+    /// The PATH it runs with, so it finds the Deno Playr found (`Tools::ytdlp_path_env`).
+    pub path_env: Option<std::ffi::OsString>,
     /// `settings.youtube_sign_in`: a browser key from `sign_in_browsers()`, or a cookies.txt file.
     pub sign_in: Option<String>,
 }
 
 impl YtDlp {
     pub fn from_core(core: &Core) -> Result<YtDlp> {
-        let path = core.tools.read().require_ytdlp()?.to_path_buf();
+        let (path, path_env) = {
+            let tools = core.tools.read();
+            (tools.require_ytdlp()?.to_path_buf(), tools.ytdlp_path_env.clone())
+        };
         let sign_in = core.settings.read().youtube_sign_in.clone().filter(|s| !s.trim().is_empty());
-        Ok(YtDlp { path, sign_in })
+        Ok(YtDlp { path, path_env, sign_in })
     }
 
     /// A yt-dlp command, using the browser's cookies when `signed_in`. Messages come back as
     /// UTF-8; on Windows yt-dlp would otherwise write them in the ANSI code page ("you�re").
     pub(crate) fn command(&self, signed_in: bool) -> Command {
         let mut cmd = tools::command(&self.path);
+        if let Some(path) = &self.path_env {
+            cmd.env("PATH", path);
+        }
         cmd.args(["--encoding", "utf-8"]);
         if let (true, Some(choice)) = (signed_in, &self.sign_in) {
             cmd.args(sign_in_args(choice));
@@ -689,7 +680,7 @@ pub fn is_bot_check(message: &str) -> bool {
 /// Checks the sign-in the way playback would use it, on one well-known video. Returns
 /// YouTube's warning about the cookies, if it gave one.
 pub fn test_sign_in(ytdlp: &Path, choice: &str) -> Result<Option<String>> {
-    let dl = YtDlp { path: ytdlp.to_path_buf(), sign_in: Some(choice.to_string()) };
+    let dl = YtDlp { path: ytdlp.to_path_buf(), path_env: None, sign_in: Some(choice.to_string()) };
     let out = dl
         .command(true)
         .args(["-j", "--no-playlist", "-f", PLAYBACK_AUDIO, "https://music.youtube.com/watch?v=dQw4w9WgXcQ"])
@@ -762,7 +753,7 @@ pub fn sign_in_cookies(choice: &str, ytdlp: Option<&Path>, scratch: &Path) -> Re
         firefox_cookies(&db).with_context(|| format!("couldn't read {name}'s cookies"))?
     } else {
         let path = ytdlp.with_context(|| format!("reading {name}'s cookies needs yt-dlp (see Settings → Tools)"))?;
-        ytdlp_cookies(&YtDlp { path: path.to_path_buf(), sign_in: Some(choice.to_string()) }, scratch)?
+        ytdlp_cookies(&YtDlp { path: path.to_path_buf(), path_env: None, sign_in: Some(choice.to_string()) }, scratch)?
     };
     let now = util::now();
     all.retain(|c| matches!(c.host.trim_start_matches('.'), "youtube.com" | "music.youtube.com") && (c.expires == 0 || c.expires > now));
@@ -870,9 +861,6 @@ pub struct Resolved {
     pub available_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub direct: bool,
-    pub title: String,
-    pub artist: String,
-    pub album: Option<String>,
     pub thumbnail: Option<String>,
     /// Resolved with the browser's sign-in, so fetching it with yt-dlp needs that too.
     pub signed_in: bool,
@@ -890,6 +878,20 @@ pub struct YtState {
     inflight: Mutex<HashMap<String, Arc<Slot>>>,
     /// When YouTube last turned away a request from this network (bot check, rate limit).
     turned_away: Mutex<Option<Instant>>,
+    /// Songs being downloaded right now (video ids).
+    downloading: Mutex<HashSet<String>>,
+}
+
+/// A song marked as being downloaded, until this is dropped.
+pub struct DownloadClaim<'a> {
+    state: &'a YtState,
+    id: String,
+}
+
+impl Drop for DownloadClaim<'_> {
+    fn drop(&mut self) {
+        self.state.downloading.lock().remove(&self.id);
+    }
 }
 
 /// How long YouTube's distrust is assumed to last after it turned a request away.
@@ -901,9 +903,19 @@ impl YtState {
         self.get_with(dl, id, BEST_AUDIO, id)
     }
 
-    /// Like `get`, but prefers AAC (M4A), which the built-in decoder plays without ffmpeg.
+    /// Like `get`, but prefers AAC (M4A).
     pub fn get_for_playback(&self, dl: &YtDlp, id: &str) -> Result<Arc<Resolved>> {
         self.get_with(dl, id, PLAYBACK_AUDIO, &format!("play:{id}"))
+    }
+
+    /// Marks a song as being downloaded; None when it already is (a second download of it
+    /// would only fail or make a second copy).
+    pub fn claim_download(&self, id: &str) -> Option<DownloadClaim<'_>> {
+        self.downloading.lock().insert(id.to_string()).then(|| DownloadClaim { state: self, id: id.to_string() })
+    }
+
+    pub fn is_downloading(&self, id: &str) -> bool {
+        self.downloading.lock().contains(id)
     }
 
     /// True for a while after YouTube turned Playr away. Requests then go signed in straight
@@ -913,8 +925,7 @@ impl YtState {
     }
 
     fn get_with(&self, dl: &YtDlp, id: &str, format: &str, key: &str) -> Result<Arc<Resolved>> {
-        let id_key = key;
-        if let Some((r, at)) = self.cache.lock().get(id_key) {
+        if let Some((r, at)) = self.cache.lock().get(key) {
             let expired = r.expires_at.map_or(at.elapsed() > Duration::from_secs(4 * 3600), |e| util::now() > e - 600);
             if !expired {
                 return Ok(r.clone());
@@ -922,11 +933,11 @@ impl YtState {
         }
         let (slot, owner) = {
             let mut inflight = self.inflight.lock();
-            match inflight.get(id_key) {
+            match inflight.get(key) {
                 Some(s) => (s.clone(), false),
                 None => {
                     let s = Arc::new(Slot::default());
-                    inflight.insert(id_key.to_string(), s.clone());
+                    inflight.insert(key.to_string(), s.clone());
                     (s, true)
                 }
             }
@@ -934,11 +945,11 @@ impl YtState {
         if owner {
             let result = self.resolve(dl, id, format).map(Arc::new).map_err(|e| format!("{e:#}"));
             if let Ok(r) = &result {
-                self.cache.lock().insert(id_key.to_string(), (r.clone(), Instant::now()));
+                self.cache.lock().insert(key.to_string(), (r.clone(), Instant::now()));
             }
             *slot.result.lock() = Some(result.clone());
             slot.cv.notify_all();
-            self.inflight.lock().remove(id_key);
+            self.inflight.lock().remove(key);
             return result.map_err(|e| anyhow!(e));
         }
         let mut guard = slot.result.lock();
@@ -1018,17 +1029,6 @@ fn parse_resolved(stdout: &[u8], signed_in: bool) -> Result<Resolved> {
         .split(['?', '&'])
         .find_map(|p| p.strip_prefix("expire="))
         .and_then(|e| e.parse::<i64>().ok());
-    let artist = v["artists"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|a| a.as_str())
-        .or(v["artist"].as_str().map(|a| a.split(',').next().unwrap_or(a)))
-        .or(v["channel"].as_str())
-        .or(v["uploader"].as_str())
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches(" - Topic")
-        .to_string();
     Ok(Resolved {
         direct: protocol == "https" || protocol == "http",
         url,
@@ -1038,9 +1038,6 @@ fn parse_resolved(stdout: &[u8], signed_in: bool) -> Result<Resolved> {
         duration: v["duration"].as_f64(),
         available_at: v["available_at"].as_i64(),
         expires_at,
-        title: v["track"].as_str().or(v["title"].as_str()).unwrap_or("").to_string(),
-        artist,
-        album: v["album"].as_str().map(str::to_string),
         thumbnail: v["thumbnail"].as_str().map(str::to_string),
         signed_in,
     })
@@ -1057,7 +1054,7 @@ fn wait_until_available(r: &Resolved) {
 
 /// Fetches bytes [start, end] of the stream. Returns (data, total size).
 fn fetch_range(r: &Resolved, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>), u16> {
-    let mut req = agent().get(&r.url);
+    let mut req = net::agent().get(&r.url);
     for (k, v) in &r.headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -1126,18 +1123,9 @@ fn ensure_cached(core: &Core, dl: &YtDlp, r: &Resolved, id: &str) -> Result<Path
         .context("downloaded file not found")
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Prepared {
-    pub video_id: String,
-    pub duration: Option<f64>,
-    pub title: String,
-    pub artist: String,
-    pub album: Option<String>,
-    pub ready_in: f64,
-}
-
-pub fn prepare(core: &Core, id: &str) -> Result<Prepared> {
+/// Resolves a song's stream ahead of time (when the pointer rests on it), so playing it
+/// starts at once.
+pub fn prepare(core: &Core, id: &str) -> Result<()> {
     if !valid_video_id(id) {
         bail!("invalid video id");
     }
@@ -1145,22 +1133,14 @@ pub fn prepare(core: &Core, id: &str) -> Result<Prepared> {
     if dl.sign_in.is_none() && core.yt.turned_away() {
         bail!("not fetching ahead while YouTube is wary of this network");
     }
-    let r = core.yt.get_for_playback(&dl, id)?;
-    Ok(Prepared {
-        video_id: id.into(),
-        duration: r.duration,
-        title: r.title.clone(),
-        artist: r.artist.clone(),
-        album: r.album.clone(),
-        ready_in: r.available_at.map(|a| (a - util::now()).max(0) as f64).unwrap_or(0.0),
-    })
+    core.yt.get_for_playback(&dl, id)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
 // Downloading
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct DownloadRequest {
     pub video_id: String,
     /// File name without extension.
@@ -1183,15 +1163,19 @@ pub fn download(core: &Arc<Core>, req: DownloadRequest, job: &JobHandle) -> Resu
     if !folder.is_dir() {
         std::fs::create_dir_all(&folder).with_context(|| format!("can't create folder {}", folder.display()))?;
     }
+    // Two downloads of one song used to share its temporary file: the first to finish
+    // deleted it from under the other.
+    let _claim = core.yt.claim_download(&req.video_id).context("this song is already downloading")?;
     let dl = YtDlp::from_core(core)?;
-    let ffmpeg = core.tools.read().ffmpeg.clone();
-    let quality = settings::mp3_quality_args(&core.settings.read().mp3_quality);
+    let quality = core.settings.read().mp3_quality.clone();
     let tmp_dir = core.cache_dir.join("downloads");
     std::fs::create_dir_all(&tmp_dir)?;
 
     core.jobs.progress(job, 0.02, "Finding the audio stream…");
     let r = core.yt.get(&dl, &req.video_id)?;
-    let source = tmp_dir.join(format!("{}.{}", req.video_id, r.ext));
+    // The process id keeps another Playr running at the same time off this file too.
+    let temp = TempFiles { dir: tmp_dir.clone(), stem: format!("{}-{}", req.video_id, std::process::id()) };
+    let source = tmp_dir.join(format!("{}.{}", temp.stem, r.ext));
     if r.direct {
         if let Some(at) = r.available_at {
             let wait = at - util::now();
@@ -1205,14 +1189,18 @@ pub fn download(core: &Arc<Core>, req: DownloadRequest, job: &JobHandle) -> Resu
                 bail!("cancelled");
             }
             eprintln!("direct download failed ({e:#}), falling back to yt-dlp");
+            // yt-dlp would take the half-finished file for a finished one.
+            temp.clear();
             download_with_ytdlp(core, &dl, &r, &req.video_id, &source, job)?;
         }
     } else {
         download_with_ytdlp(core, &dl, &r, &req.video_id, &source, job)?;
     }
     if job.cancelled() {
-        let _ = std::fs::remove_file(&source);
         bail!("cancelled");
+    }
+    if !source.is_file() {
+        bail!("the downloaded audio went missing before it could be saved");
     }
 
     // Convert (or keep) the audio.
@@ -1227,32 +1215,32 @@ pub fn download(core: &Arc<Core>, req: DownloadRequest, job: &JobHandle) -> Resu
     let target = util::unique_path(&folder, &stem, target_ext);
     let part = folder.join(format!("{stem}.playr-tmp.{target_ext}"));
     if convert {
-        let ffmpeg = ffmpeg.as_deref().context("ffmpeg is needed to save as MP3 but wasn't found")?;
-        core.jobs.progress(job, 0.75, if target_ext == "mp3" { "Converting to MP3…" } else { "Saving…" });
+        const MP3: &str = "Converting to MP3…";
+        core.jobs.progress(job, 0.75, if target_ext == "mp3" { MP3 } else { "Saving…" });
         let _permit = core.heavy.acquire();
-        let mut cmd = tools::command(ffmpeg);
-        cmd.args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-i"]).arg(&source).args(["-map", "0:a:0", "-vn"]);
-        if target_ext == "mp3" {
-            cmd.args(["-c:a", "libmp3lame"]).args(&quality).args(["-id3v2_version", "3", "-f", "mp3"]);
-        } else {
-            cmd.args(["-c:a", "copy", "-f", "opus"]);
-        }
-        let out = cmd.arg(&part).output()?;
-        if !out.status.success() {
+        let made = util::guarded(|| match target_ext {
+            "mp3" => convert::to_mp3(&source, &part, &quality, |f| {
+                core.jobs.progress(job, 0.75 + f * 0.17, MP3);
+                !job.cancelled()
+            }),
+            _ => convert::webm_to_opus(&source, &part).map(|_| true),
+        });
+        let made = made.and_then(|whole| if whole { Ok(()) } else { bail!("what YouTube sent is damaged") });
+        if let Err(e) = made {
             let _ = std::fs::remove_file(&part);
-            bail!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            return Err(e.context("couldn't save the song"));
         }
     } else {
         std::fs::copy(&source, &part)?;
     }
-    let _ = std::fs::remove_file(&source);
+    temp.clear();
 
     core.jobs.progress(job, 0.92, "Writing tags…");
     let cover = if req.embed_cover {
         req.cover_url
             .as_deref()
             .or(r.thumbnail.as_deref())
-            .and_then(|u| fetch_image(u).ok())
+            .and_then(|u| net::get_bytes(u, 10 * 1024 * 1024).ok())
             .and_then(|bytes| tags::to_cover_jpeg(&bytes, 800, true).ok())
     } else {
         None
@@ -1265,7 +1253,7 @@ pub fn download(core: &Arc<Core>, req: DownloadRequest, job: &JobHandle) -> Resu
         ..Default::default()
     };
     let cover_edit = cover.map(tags::CoverEdit::Set).unwrap_or(tags::CoverEdit::Keep);
-    if let Err(e) = tags::write_tags(&part, &edit, &cover_edit, None) {
+    if let Err(e) = tags::write_tags(&part, &edit, &cover_edit) {
         eprintln!("tagging failed: {e:#}");
     }
     std::fs::rename(&part, &target).context("couldn't move the file into place")?;
@@ -1286,6 +1274,30 @@ pub fn download(core: &Arc<Core>, req: DownloadRequest, job: &JobHandle) -> Resu
         let _ = library::refresh(core);
     }
     Ok(target)
+}
+
+/// A download's temporary files (`<stem>.webm`, yt-dlp's `<stem>.webm.part`, …), deleted
+/// however the download ends.
+struct TempFiles {
+    dir: PathBuf,
+    stem: String,
+}
+
+impl TempFiles {
+    fn clear(&self) {
+        let prefix = format!("{}.", self.stem);
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 fn download_direct(core: &Core, r: &Resolved, dest: &Path, job: &JobHandle) -> Result<()> {
@@ -1359,23 +1371,16 @@ fn download_with_ytdlp(core: &Core, dl: &YtDlp, r: &Resolved, id: &str, dest: &P
     }
     // yt-dlp picks the extension; find what it wrote.
     let dir = dest.parent().context("bad temp path")?;
+    let stem = dest.file_stem().context("bad temp path")?;
     let produced = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id) && !util::is_temp_name(&p.to_string_lossy()))
+        .find(|p| p.file_stem() == Some(stem) && !util::is_temp_name(&p.to_string_lossy()))
         .context("yt-dlp finished but no file was found")?;
     if produced != dest {
         std::fs::rename(&produced, dest)?;
     }
     Ok(())
-}
-
-fn fetch_image(url: &str) -> Result<Vec<u8>> {
-    let mut resp = agent().get(url).call()?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status().as_u16());
-    }
-    Ok(resp.body_mut().with_config().limit(10 * 1024 * 1024).read_to_vec()?)
 }
 
 /// Default file name for a download, in the user's chosen style.
@@ -1591,7 +1596,6 @@ fn parse_panel_item(item: &Value) -> Option<SearchResult> {
         album,
         thumbnail,
         thumbnail_large,
-        kind: "song".into(),
         extra: None,
     })
 }
@@ -1653,7 +1657,7 @@ mod tests {
     }
 
     fn dl(sign_in: Option<&str>) -> YtDlp {
-        YtDlp { path: PathBuf::from("yt-dlp"), sign_in: sign_in.map(str::to_string) }
+        YtDlp { path: PathBuf::from("yt-dlp"), path_env: None, sign_in: sign_in.map(str::to_string) }
     }
 
     fn message(stderr: &str, sign_in: Option<&str>, signed_in: bool) -> String {
@@ -1837,5 +1841,48 @@ mod tests {
         assert_eq!(found[1].list_id, "RDCLAK5uy_kVBfp1Jw1aU");
         assert_eq!(found[1].author, "YouTube Music");
         assert_eq!(found[1].extra.as_deref(), Some("50 songs"));
+    }
+
+    /// The same song downloaded twice at once (Download pressed again while the first is still
+    /// going): `PLAYR_DATA_DIR=<empty scratch dir> cargo test live_download_twice -- --ignored --nocapture`
+    /// (PLAYR_VIDEO=<id> for another song, PLAYR_FORMAT=original to keep YouTube's sound).
+    #[test]
+    #[ignore]
+    fn live_download_twice() {
+        assert!(std::env::var_os("PLAYR_DATA_DIR").is_some(), "use a scratch profile");
+        let core = crate::app_state::Core::init().unwrap();
+        let id = std::env::var("PLAYR_VIDEO").unwrap_or_else(|_| "5KfMNuz9oFU".into());
+        let folder = util::path_str(&core.data_dir.join("saved"));
+        let runs: Vec<_> = (0..2u64)
+            .map(|i| {
+                let core = core.clone();
+                let req = DownloadRequest {
+                    video_id: id.clone(),
+                    file_name: format!("song {i}"),
+                    folder: folder.clone(),
+                    format: std::env::var("PLAYR_FORMAT").unwrap_or_else(|_| "mp3".into()),
+                    title: "Song".into(),
+                    artist: "Band".into(),
+                    album: None,
+                    cover_url: None,
+                    embed_cover: true,
+                };
+                std::thread::spawn(move || {
+                    let gap: u64 = std::env::var("PLAYR_GAP_MS").ok().and_then(|g| g.parse().ok()).unwrap_or(1500);
+                    std::thread::sleep(Duration::from_millis(gap * i));
+                    let job = core.jobs.start(&req.file_name);
+                    download(&core, req, &job).map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        let results: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        for r in &results {
+            println!("{r:?}");
+        }
+        let left: Vec<_> = std::fs::read_dir(core.cache_dir.join("downloads")).unwrap().flatten().map(|e| e.file_name()).collect();
+        println!("left in the temporary folder: {left:?}");
+        assert!(results[0].is_ok());
+        assert!(results.iter().all(|r| r.as_ref().is_ok_and(|p| p.is_file()) || r.as_ref().is_err_and(|e| e.contains("already"))), "{results:?}");
+        assert!(left.is_empty());
     }
 }

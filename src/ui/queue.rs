@@ -1,7 +1,6 @@
 //! The play queue panel (right side): reorder by dragging, remove, jump.
 
 use super::actions::{self, plural};
-use super::skin;
 use super::theme;
 use super::widgets::{self, fmt_time};
 use super::App;
@@ -10,16 +9,13 @@ use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Vec2};
 
 const ROW: f32 = 40.0;
 
-/// Returns the panel's area.
-pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
-    let margin = egui::Margin::same(10 + skin::pad());
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::right("queue")
         .resizable(true)
         .default_size(app.prefs.queue_width)
         .size_range(240.0..=520.0)
-        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(margin))
+        .frame(egui::Frame::NONE.fill(theme::bg_side()).inner_margin(10))
         .show(ui, |ui| {
-            skin::panel_board(ui, margin);
             let lyrics = app.prefs.queue_lyrics;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if lyrics { "Lyrics" } else { "Queue" }).size(16.0).strong());
@@ -28,8 +24,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
                         app.prefs.queue_open = false;
                         app.save_prefs();
                     }
-                    let tip = if lyrics { "Back to the queue" } else { "Show the playing song's lyrics here" };
-                    if ui.add(egui::Button::new("🎤  Lyrics").selected(lyrics)).on_hover_text(tip).clicked() {
+                    if ui.add(egui::Button::new("🎤  Lyrics").selected(lyrics)).clicked() {
                         app.prefs.queue_lyrics = !lyrics;
                         app.queue_scroll = lyrics;
                         app.save_prefs();
@@ -61,9 +56,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
                 ui.add_space(4.0);
             }
             list(app, ui);
-        })
-        .response
-        .rect
+        });
 }
 
 /// The radio last listened to, above the queue: what's on air while it plays, a button to
@@ -112,7 +105,7 @@ fn radio_row(app: &mut App, ui: &mut egui::Ui) {
     let mut clicked_button = false;
     let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(rect.right() - 4.0 - buttons_w, rect.top()), Pos2::new(rect.right() - 4.0, rect.bottom()))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     if on {
-        if widgets::icon_button(&mut buttons, "⏹", "Turn the radio off — back to your queue", 12.0, None).clicked() {
+        if widgets::icon_button(&mut buttons, "⏹", "Turn the radio off", 12.0, None).clicked() {
             app.player.leave_radio();
             clicked_button = true;
         }
@@ -121,7 +114,7 @@ fn radio_row(app: &mut App, ui: &mut egui::Ui) {
             app.player.toggle();
             clicked_button = true;
         }
-    } else if widgets::icon_button(&mut buttons, "▶", &format!("Turn on {} (your queue waits until you turn it off)", st.name), 13.0, None).clicked() {
+    } else if widgets::icon_button(&mut buttons, "▶", &format!("Turn on {}", st.name), 13.0, None).clicked() {
         app.actions.push(super::Action::RadioToggle);
         clicked_button = true;
     }
@@ -184,7 +177,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let mut drop_at: Option<usize> = None;
     let mut list_rect = Rect::NOTHING;
     let mut song_drop: Option<usize> = None;
-    area.show_rows(ui, ROW, n, |ui, range| {
+    let out = area.show_rows(ui, ROW, n, |ui, range| {
         let top = ui.cursor().top() - range.start as f32 * ROW;
         list_rect = ui.clip_rect();
         // Where the dragged song would land: the gap nearest the pointer.
@@ -265,8 +258,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(rect, 5, theme::bg_side().gamma_multiply(0.7));
             }
             let resp = if app.queue_drag.is_some() { resp.on_hover_cursor(egui::CursorIcon::Grabbing) } else { resp };
-            let tip = if waiting { "Double-click to turn the radio off and play this · drag to reorder" } else { "Double-click to play · drag to reorder" };
-            resp.on_hover_text(tip).context_menu(|ui| {
+            let resp = if waiting { resp.on_hover_text("Double-click turns the radio off and plays this") } else { resp };
+            resp.context_menu(|ui| {
                 if ui.button("▶  Play now").clicked() {
                     jump = Some(i);
                     ui.close();
@@ -278,6 +271,10 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
+    // Scrolled (nearly) to the end: a mix goes on.
+    if n > 0 && !waiting && out.state.clamped_offset().y + out.inner_rect.height() > out.content_size.y - 4.0 * ROW {
+        app.player.scrolled_to_end();
+    }
     // Finish a drag: move the song to where it was dropped.
     if let Some(from) = app.queue_drag {
         if let Some(to) = drop_at {

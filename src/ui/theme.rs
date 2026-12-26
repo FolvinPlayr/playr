@@ -4,175 +4,56 @@ use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextS
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// The interface colours. They depend on the skin, so they're read at draw time.
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub bg: Color32,
-    pub bg_side: Color32,
-    pub surface: Color32,
-    pub surface_2: Color32,
-    pub surface_3: Color32,
-    pub hover: Color32,
-    pub border: Color32,
-    pub text: Color32,
-    pub text_2: Color32,
-    pub text_3: Color32,
-    pub good: Color32,
-    pub warn: Color32,
-    pub bad: Color32,
-    pub star: Color32,
-    /// Skins with their own colour scheme replace the user's accent.
-    pub accent: Option<Accent>,
-    pub radius: u8,
-}
-
 const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-const DEFAULT: Palette = Palette {
-    bg: rgb(0x0b0d12),
-    bg_side: rgb(0x0e1117),
-    surface: rgb(0x141821),
-    surface_2: rgb(0x1a1f2a),
-    surface_3: rgb(0x222836),
-    hover: Color32::from_rgba_premultiplied(11, 11, 11, 11),
-    border: rgb(0x1f232b),
-    text: rgb(0xeef1f7),
-    text_2: rgb(0xaab2c2),
-    text_3: rgb(0x6e7789),
-    good: rgb(0x34d399),
-    warn: rgb(0xfbbf24),
-    bad: rgb(0xf87171),
-    star: rgb(0xfbbf24),
-    accent: None,
-    radius: 6,
-};
-
-/// Bog's UI: dark bog-wood boards, parchment, moss-green highlights.
-const BOG: Palette = Palette {
-    bg: rgb(0x110d0a),
-    bg_side: rgb(0x110d0a),
-    surface: rgb(0x2b2119),
-    surface_2: rgb(0x382c23),
-    surface_3: rgb(0x4f3b2e),
-    hover: Color32::from_rgba_premultiplied(14, 12, 9, 14),
-    border: rgb(0x000000),
-    text: rgb(0xf1e6d2),
-    text_2: rgb(0xc9b89c),
-    text_3: rgb(0x8f7c64),
-    good: rgb(0x7ed383),
-    warn: rgb(0xe8b04a),
-    bad: rgb(0xe06c5a),
-    star: rgb(0xe8c25a),
-    accent: Some(Accent { main: rgb(0x6ec173), second: rgb(0x3f7d4a), text: rgb(0xadf0af) }),
-    radius: 0,
-};
-
-/// Bog's Winter UI: the same boards, frosted, with icy highlights.
-const BOG_WINTER: Palette = Palette {
-    text: rgb(0xeef2f4),
-    text_2: rgb(0xc6c2b8),
-    good: rgb(0x90b8d9),
-    accent: Some(Accent { main: rgb(0x90b8d9), second: rgb(0x5f86a8), text: rgb(0xdcdfe1) }),
-    ..BOG
-};
-
-/// Bog's Fall UI: the same boards, with amber highlights, autumn vines and pumpkins.
-const BOG_FALL: Palette = Palette {
-    text: rgb(0xf6e7cf),
-    good: rgb(0xedbd6a),
-    accent: Some(Accent { main: rgb(0xedbd6a), second: rgb(0xc6943e), text: rgb(0xfbdca7) }),
-    ..BOG
-};
-
-/// (id, name, description) of each skin; its colour choices are in `skin_variants`.
-pub const SKINS: [(&str, &str, &str); 2] = [
-    ("default", "Playr", "The standard dark look."),
-    ("bog", "Bog", "Bog-wood boards and parchment, from Bog's UI packs."),
-];
-
-/// The skin a skin id belongs to: "bog_winter" is a colour of "bog".
-pub fn skin_family(id: &str) -> &str {
-    if id.starts_with("bog") && super::skin::available(id) {
-        "bog"
-    } else {
-        "default"
-    }
+pub const fn bg() -> Color32 {
+    rgb(0x0b0d12)
+}
+pub const fn bg_side() -> Color32 {
+    rgb(0x0e1117)
+}
+pub const fn surface() -> Color32 {
+    rgb(0x141821)
+}
+pub const fn surface_2() -> Color32 {
+    rgb(0x1a1f2a)
+}
+pub const fn surface_3() -> Color32 {
+    rgb(0x222836)
+}
+pub const fn hover() -> Color32 {
+    Color32::from_rgba_premultiplied(11, 11, 11, 11)
+}
+pub const fn border() -> Color32 {
+    rgb(0x1f232b)
+}
+pub const fn text() -> Color32 {
+    rgb(0xeef1f7)
+}
+pub const fn text_2() -> Color32 {
+    rgb(0xaab2c2)
+}
+pub const fn text_3() -> Color32 {
+    rgb(0x6e7789)
+}
+pub const fn good() -> Color32 {
+    rgb(0x34d399)
+}
+pub const fn warn() -> Color32 {
+    rgb(0xfbbf24)
+}
+pub const fn bad() -> Color32 {
+    rgb(0xf87171)
+}
+pub const fn star() -> Color32 {
+    rgb(0xfbbf24)
 }
 
-/// Colour choices of a skin that brings its own: (id, name, swatch colour).
-pub fn skin_variants(family: &str) -> Vec<(&'static str, &'static str, Color32)> {
-    let swatch = |id: &str| palette_for(id).accent.map(|a| a.main).unwrap_or(Color32::GRAY);
-    match family {
-        "bog" => vec![("bog", "Bog", swatch("bog")), ("bog_winter", "Winter", swatch("bog_winter")), ("bog_fall", "Fall", swatch("bog_fall"))],
-        _ => Vec::new(),
-    }
-}
-
-fn palette_for(skin: &str) -> Palette {
-    match skin {
-        "bog" => BOG,
-        "bog_winter" => BOG_WINTER,
-        "bog_fall" => BOG_FALL,
-        _ => DEFAULT,
-    }
-}
-
-thread_local! {
-    static PALETTE: Cell<Palette> = const { Cell::new(DEFAULT) };
-}
-
-pub fn pal() -> Palette {
-    PALETTE.with(|p| p.get())
-}
-
-pub fn bg() -> Color32 {
-    pal().bg
-}
-pub fn bg_side() -> Color32 {
-    pal().bg_side
-}
-pub fn surface() -> Color32 {
-    pal().surface
-}
-pub fn surface_2() -> Color32 {
-    pal().surface_2
-}
-pub fn surface_3() -> Color32 {
-    pal().surface_3
-}
-pub fn hover() -> Color32 {
-    pal().hover
-}
-pub fn border() -> Color32 {
-    pal().border
-}
-pub fn text() -> Color32 {
-    pal().text
-}
-pub fn text_2() -> Color32 {
-    pal().text_2
-}
-pub fn text_3() -> Color32 {
-    pal().text_3
-}
-pub fn good() -> Color32 {
-    pal().good
-}
-pub fn warn() -> Color32 {
-    pal().warn
-}
-pub fn bad() -> Color32 {
-    pal().bad
-}
-pub fn star() -> Color32 {
-    pal().star
-}
-
-/// Corner radius of the current skin.
-pub fn radius() -> u8 {
-    pal().radius
+/// Corner radius of pictures, buttons and boxes.
+pub const fn radius() -> u8 {
+    6
 }
 
 /// The user-picked accent colour.
@@ -192,12 +73,8 @@ pub const ACCENTS: [(&str, &str); 6] = [
     ("rose", "Rose"),
 ];
 
-/// The accent in use: the skin's own, or else the named one.
+/// An accent by its name in the settings.
 pub fn accent(name: &str) -> Accent {
-    pal().accent.unwrap_or_else(|| accent_named(name))
-}
-
-pub fn accent_named(name: &str) -> Accent {
     let (m, s, t) = match name {
         "ember" => (0xf97316, 0xef4444, 0xfdba74),
         "ocean" => (0x0ea5e9, 0x6366f1, 0x7dd3fc),
@@ -209,15 +86,9 @@ pub fn accent_named(name: &str) -> Accent {
     Accent { main: rgb(m), second: rgb(s), text: rgb(t) }
 }
 
-pub fn apply(ctx: &egui::Context, accent_name: &str, skin: &str) {
-    // A skin this build has no art for falls back to the plain look.
-    let skin = if super::skin::available(skin) { skin } else { "default" };
-    let p = palette_for(skin);
-    PALETTE.with(|c| c.set(p));
-    super::skin::load(ctx, skin);
+pub fn apply(ctx: &egui::Context, accent_name: &str) {
     let a = accent(accent_name);
-    let r = p.radius;
-    let skinned = p.accent.is_some();
+    let r = radius();
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(20.0)),
@@ -235,49 +106,35 @@ pub fn apply(ctx: &egui::Context, accent_name: &str, skin: &str) {
         style.animation_time = 0.08;
         let v = &mut style.visuals;
         *v = egui::Visuals::dark();
-        v.panel_fill = p.bg;
-        v.window_fill = p.surface;
-        v.extreme_bg_color = if skinned { rgb(0x1a140f) } else { rgb(0x10131a) };
-        v.faint_bg_color = p.surface;
-        v.code_bg_color = p.surface_2;
-        v.window_stroke = Stroke::new(1.0, p.border);
-        v.window_corner_radius = (if skinned { 0 } else { r + 4 }).into();
-        v.menu_corner_radius = (if skinned { 0 } else { r + 2 }).into();
+        v.panel_fill = bg();
+        v.window_fill = surface();
+        v.extreme_bg_color = rgb(0x10131a);
+        v.faint_bg_color = surface();
+        v.code_bg_color = surface_2();
+        v.window_stroke = Stroke::new(1.0, border());
+        v.window_corner_radius = (r + 4).into();
+        v.menu_corner_radius = (r + 2).into();
         v.selection.bg_fill = a.main.gamma_multiply(0.45);
         v.selection.stroke = Stroke::new(1.0, a.text);
         v.hyperlink_color = a.text;
-        v.override_text_color = Some(p.text);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_2);
+        v.override_text_color = Some(text());
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text_2());
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = r.into();
         }
-        v.widgets.inactive.weak_bg_fill = p.surface_2;
-        v.widgets.inactive.bg_fill = p.surface_2;
+        v.widgets.inactive.weak_bg_fill = surface_2();
+        v.widgets.inactive.bg_fill = surface_2();
         v.widgets.inactive.bg_stroke = Stroke::NONE;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_2);
-        v.widgets.hovered.weak_bg_fill = p.surface_3;
-        v.widgets.hovered.bg_fill = p.surface_3;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, text_2());
+        v.widgets.hovered.weak_bg_fill = surface_3();
+        v.widgets.hovered.bg_fill = surface_3();
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, rgb(0x303644));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, text());
         v.widgets.active.weak_bg_fill = a.main.gamma_multiply(0.6);
         v.widgets.active.bg_fill = a.main.gamma_multiply(0.6);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
-        v.widgets.open.weak_bg_fill = p.surface_3;
-        if skinned {
-            // The packs' buttons: dark wood with a black rim that lights up in the accent.
-            v.widgets.inactive.weak_bg_fill = p.surface;
-            v.widgets.inactive.bg_fill = p.surface;
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, rgb(0x050403));
-            v.widgets.hovered.weak_bg_fill = p.surface;
-            v.widgets.hovered.bg_fill = p.surface_2;
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, a.text);
-            v.widgets.active.weak_bg_fill = p.surface_3;
-            v.widgets.active.bg_fill = a.main;
-            v.widgets.active.bg_stroke = Stroke::new(1.0, a.text);
-            v.widgets.open.bg_stroke = Stroke::new(1.0, a.text);
-            v.selection.bg_fill = a.main.gamma_multiply(0.35);
-        }
+        v.widgets.active.fg_stroke = Stroke::new(1.0, text());
+        v.widgets.open.weak_bg_fill = surface_3();
         v.slider_trailing_fill = true;
         v.striped = false;
         v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(120) };
